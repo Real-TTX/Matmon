@@ -218,6 +218,13 @@ public sealed class CreateNotificationRuleInput
 
     public List<NotificationEscalationInput> Escalations { get; set; } = NotificationEscalationInput.Rows(null);
 
+    /// <summary>Where it goes when it could not be delivered for <see cref="FallbackAfterMinutes"/> minutes (null = no fallback).</summary>
+    public Guid? FallbackSenderId { get; set; }
+
+    public Guid? FallbackReceiverId { get; set; }
+
+    public int? FallbackAfterMinutes { get; set; }
+
     public List<SelectListItem> SenderOptions { get; set; } = [];
 
     public List<SelectListItem> ReceiverOptions { get; set; } = [];
@@ -750,6 +757,13 @@ public sealed class WorkspaceNotificationRuleEditorInput
     public string ShortTemplate { get; set; } = NotificationTemplateCatalog.DefaultShortTemplate;
 
     public List<NotificationEscalationInput> Escalations { get; set; } = NotificationEscalationInput.Rows(null);
+
+    /// <summary>Where it goes when it could not be delivered for <see cref="FallbackAfterMinutes"/> minutes (null = no fallback).</summary>
+    public Guid? FallbackSenderId { get; set; }
+
+    public Guid? FallbackReceiverId { get; set; }
+
+    public int? FallbackAfterMinutes { get; set; }
 
     public List<SelectListItem> SenderOptions { get; set; } = [];
 

@@ -149,6 +149,22 @@ public sealed partial class WorkspaceModel
     private static string TestPrefix(string? template, string fallback) =>
         "[Test] " + (string.IsNullOrWhiteSpace(template) ? fallback : template);
 
+    /// <summary>Notifications waiting in the outbox: try them all at the next tick.</summary>
+    public IActionResult OnPostRetryOutbox()
+    {
+        var count = HttpContext.RequestServices.GetRequiredService<NotificationOutbox>().RetryNow(DateTimeOffset.UtcNow);
+        StatusMessage = $"{count} waiting notification{(count == 1 ? " is" : "s are")} tried again within a few seconds.";
+        return RedirectToPage();
+    }
+
+    public IActionResult OnPostDiscardOutboxEntry(Guid entryId)
+    {
+        StatusMessage = HttpContext.RequestServices.GetRequiredService<NotificationOutbox>().Remove(entryId)
+            ? "The notification was discarded - it will not be sent."
+            : "That notification is no longer waiting - it was sent or given up meanwhile.";
+        return RedirectToPage();
+    }
+
     public IActionResult OnPostDeleteNotificationRule()
     {
         try
@@ -386,6 +402,9 @@ public sealed partial class WorkspaceModel
             HtmlTemplate = string.IsNullOrWhiteSpace(rule.HtmlTemplate) ? NotificationTemplateCatalog.DefaultHtmlTemplate : rule.HtmlTemplate,
             ShortTemplate = string.IsNullOrWhiteSpace(rule.ShortTemplate) ? NotificationTemplateCatalog.DefaultShortTemplate : rule.ShortTemplate,
             Escalations = NotificationEscalationInput.Rows(rule.Escalations),
+            FallbackSenderId = rule.FallbackSenderId,
+            FallbackReceiverId = rule.FallbackReceiverId,
+            FallbackAfterMinutes = rule.FallbackAfterMinutes,
             SenderOptions = BuildNotificationSenderOptions(snapshot.NotificationSenders, rule.SenderId),
             ReceiverOptions = BuildNotificationReceiverOptions(snapshot.NotificationReceivers, rule.ReceiverId),
             TargetOptions = BuildNotificationTargetOptions(nodes, rule.TargetElementId),
@@ -454,6 +473,7 @@ public sealed partial class WorkspaceModel
             editor.HtmlTemplate,
             editor.ShortTemplate,
             editor.Escalations);
+        ApplyNotificationFallback(rule, editor.FallbackSenderId, editor.FallbackReceiverId, editor.FallbackAfterMinutes);
     }
 
     private static void ApplyNotificationSenderEditor(NotificationSender sender, CreateNotificationSenderInput editor)
@@ -594,6 +614,17 @@ public sealed partial class WorkspaceModel
             editor.HtmlTemplate,
             editor.ShortTemplate,
             editor.Escalations);
+        ApplyNotificationFallback(rule, editor.FallbackSenderId, editor.FallbackReceiverId, editor.FallbackAfterMinutes);
+    }
+
+    /// <summary>The rule's fallback; a receiver or minutes without a fallback sender mean nothing and are not kept.</summary>
+    private static void ApplyNotificationFallback(NotificationRule rule, Guid? senderId, Guid? receiverId, int? afterMinutes)
+    {
+        rule.FallbackSenderId = senderId;
+        rule.FallbackReceiverId = senderId is null ? null : receiverId;
+        rule.FallbackAfterMinutes = senderId is null || afterMinutes is not int minutes || minutes <= 0
+            ? null
+            : Math.Clamp(minutes, 1, NotificationFallback.MaxAfterMinutes);
     }
 
     private static void ApplyNotificationRuleValues(
@@ -799,7 +830,10 @@ public sealed partial class WorkspaceModel
                 BuildNotificationTargetSummary(rule, nodes),
                 BuildNotificationTriggerSummary(rule.TriggerStates),
                 BuildNotificationCooldownSummary(rule.CooldownMinutes, rule.Threshold)
-                    + (rule.Escalations.Count == 0 ? string.Empty : $" · escalates after {string.Join(", ", rule.Escalations.Select(step => FormatEscalationMinutes(step.AfterMinutes)))}"),
+                    + (rule.Escalations.Count == 0 ? string.Empty : $" · escalates after {string.Join(", ", rule.Escalations.Select(step => FormatEscalationMinutes(step.AfterMinutes)))}")
+                    + (rule.FallbackSenderId is Guid fallbackId && snapshot.NotificationSenders.FirstOrDefault(sender => sender.Id == fallbackId) is { } fallback
+                        ? $" · falls back to {fallback.Name} after {FormatEscalationMinutes(NotificationFallback.AfterMinutes(rule))}"
+                        : string.Empty),
                 RuleChannelLabel(snapshot.NotificationSenders, rule)))
             .ToArray();
     }

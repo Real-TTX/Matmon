@@ -213,6 +213,9 @@ builder.Services.AddSingleton<INotificationEmailSender, MailKitEmailSender>();
 // The rule's sender picks the channel (SMTP, webhook, cloud); the factory builds a delivery, the client sends it once.
 builder.Services.AddSingleton<NotificationDeliveryFactory>();
 builder.Services.AddSingleton<NotificationTransportClient>();
+// What could not go out yet - on disk, so an outage of the cloud or the SMTP server survives a restart.
+builder.Services.AddSingleton(provider => new NotificationOutbox(
+    Path.Combine(workspaceDirectory, "notification-outbox.json"), provider.GetRequiredService<ILogger<NotificationOutbox>>()));
 builder.Services.AddHttpClient(NotificationTransportClient.HttpClientName);
 // A remote probe passing its agents' requests on to the primary - downloads of agent packages take a while.
 builder.Services.AddHttpClient(AgentRelay.HttpClientName, client => client.Timeout = TimeSpan.FromMinutes(15));

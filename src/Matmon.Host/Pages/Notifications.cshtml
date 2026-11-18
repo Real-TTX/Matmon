@@ -1,6 +1,7 @@
 @page "/notifications"
 @model WorkspaceModel
 @inject Matmon.Host.Services.IMonitoringWorkspaceStore WorkspaceStore
+@inject Matmon.Host.Services.NotificationOutbox Outbox
 @{
     ViewData["Title"] = "Notifications";
     var returnUrl = Request.Path + Request.QueryString;
@@ -18,6 +19,7 @@
         ? $"Weekly · {report.DayOfWeek} {report.HourOfDay:00}:00"
         : $"Daily · {report.HourOfDay:00}:00";
     var notificationCount = Model.View.NotificationRules.Count + 1;
+    var waiting = Outbox.Snapshot();
 }
 
 @if (!string.IsNullOrWhiteSpace(Model.StatusMessage))
@@ -27,6 +29,55 @@
 @if (!string.IsNullOrWhiteSpace(Model.ErrorMessage))
 {
     <div class="mat-alert mat-alert--danger" role="alert">@MatUi.Icon("x-circle")<div class="mat-alert__body">@Model.ErrorMessage</div></div>
+}
+
+@if (waiting.Count > 0)
+{
+    @* What could not go out yet (the cloud or a mail server unreachable) - kept on disk and tried again. *@
+    <section class="mat-card" id="outbox">
+        <div class="mat-card__head">@MatUi.Icon("clock")<h2 class="mat-card__title">Waiting to be sent</h2><span class="mat-badge mat-badge--soft">@waiting.Count</span>
+            <form method="post" asp-page-handler="RetryOutbox" class="mm-push-end">
+                <button type="submit" class="mat-btn mat-btn--secondary mat-btn--sm">@MatUi.Icon("refresh")<span>Try all now</span></button>
+            </form>
+        </div>
+        <div class="mat-table-wrap">
+            <table class="mat-table">
+                <caption class="mat-sr-only">Notifications waiting to be sent</caption>
+                <thead>
+                    <tr>
+                        <th scope="col">Rule</th>
+                        <th scope="col">To</th>
+                        <th scope="col" class="mat-hide-sm">Queued</th>
+                        <th scope="col" class="mat-num">Attempts</th>
+                        <th scope="col">Last error</th>
+                        <th scope="col" class="mat-hide-sm">Next try</th>
+                        <th scope="col"><span class="mat-sr-only">Actions</span></th>
+                    </tr>
+                </thead>
+                <tbody>
+                    @foreach (var entry in waiting)
+                    {
+                        <tr>
+                            <td data-label="Rule" class="mat-table__primary">@entry.Route.RuleName@(entry.Label is null ? "" : $" ({entry.Label})")<br /><small class="mat-text-muted">@entry.Transport</small></td>
+                            <td data-label="To">@entry.RecipientLabel</td>
+                            <td data-label="Queued" class="mat-mono mat-hide-sm">@entry.CreatedUtc.ToDisplay().ToString("g")</td>
+                            <td data-label="Attempts" class="mat-num mat-mono">@entry.Attempt</td>
+                            <td data-label="Last error" class="mat-text-muted">@(entry.LastError ?? "-")</td>
+                            <td data-label="Next try" class="mat-mono mat-hide-sm">@entry.NextAttemptUtc.ToDisplay().ToString("g")</td>
+                            <td class="mat-table__cell-actions">
+                                <div class="mat-table__actions">
+                                    <form method="post" asp-page-handler="DiscardOutboxEntry" asp-route-entryId="@entry.Id">
+                                        <button type="submit" class="mat-btn mat-btn--ghost mat-btn--icon mat-btn--sm" aria-label="Discard this notification" data-tip="Discard"
+                                                data-confirm="Discard this notification? It will not be sent." data-confirm-ok="Discard" data-confirm-danger>@MatUi.Icon("trash")</button>
+                                    </form>
+                                </div>
+                            </td>
+                        </tr>
+                    }
+                </tbody>
+            </table>
+        </div>
+    </section>
 }
 
 @* Rules / Senders / Receivers are client-side tabs on this single page, so the URL stays /notifications (keeping the

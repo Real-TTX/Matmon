@@ -6,8 +6,10 @@ namespace Matmon.Host.Services;
 /// <summary>
 /// Primary-only background dispatcher: drains alert transitions from the <see cref="NotificationSpooler"/>,
 /// matches them against notification rules and hands each match to <see cref="NotificationDeliveryFactory"/> (the
-/// rule's sender picks the channel: SMTP, a webhook or the Matmon Cloud gateway) - with an in-memory retry spooler
-/// (exponential-ish backoff) so a transient failure is retried instead of lost, and a refusal (a 4xx) is reported at once.
+/// rule's sender picks the channel: SMTP, a webhook or the Matmon Cloud gateway). What could not go out waits in the
+/// <see cref="NotificationOutbox"/> on disk and is retried by <see cref="NotificationRetry"/> (up to a day; an SMS or a
+/// call only while its alert is open), goes to the rule's fallback sender once it has failed long enough, and a refusal
+/// (a 4xx) is reported at once.
 /// </summary>
 public sealed class NotificationDispatchService : BackgroundService
 {
@@ -16,22 +18,12 @@ public sealed class NotificationDispatchService : BackgroundService
     // Escalation is about minutes, not seconds - looking every 15 s is plenty and keeps the element clone off most ticks.
     private static readonly TimeSpan EscalationInterval = TimeSpan.FromSeconds(15);
 
-    // Delay before each retry, indexed by attempt count. Attempt 0 = immediate; length caps total tries.
-    private static readonly TimeSpan[] RetryBackoff =
-    [
-        TimeSpan.Zero,
-        TimeSpan.FromSeconds(30),
-        TimeSpan.FromMinutes(2),
-        TimeSpan.FromMinutes(10),
-        TimeSpan.FromMinutes(30)
-    ];
-
     private readonly NotificationSpooler _spooler;
     private readonly IMonitoringWorkspaceStore _workspaceStore;
     private readonly NotificationDeliveryFactory _deliveryFactory;
     private readonly NotificationTransportClient _transport;
+    private readonly NotificationOutbox _outbox;
     private readonly ILogger<NotificationDispatchService> _logger;
-    private readonly List<NotificationDelivery> _pending = [];
 
     // Anti-spam / flap suppression: cooldown per (rule, element) + one-recovery-per-episode gating.
     // Owned by the single dispatch loop (not thread-safe by design).
@@ -50,12 +42,14 @@ public sealed class NotificationDispatchService : BackgroundService
         IMonitoringWorkspaceStore workspaceStore,
         NotificationDeliveryFactory deliveryFactory,
         NotificationTransportClient transport,
+        NotificationOutbox outbox,
         ILogger<NotificationDispatchService> logger)
     {
         _spooler = spooler;
         _workspaceStore = workspaceStore;
         _deliveryFactory = deliveryFactory;
         _transport = transport;
+        _outbox = outbox;
         _logger = logger;
     }
 
@@ -66,9 +60,7 @@ public sealed class NotificationDispatchService : BackgroundService
         {
             try
             {
-                DrainEvents();
-                ProcessEscalations();
-                await ProcessPendingAsync(stoppingToken);
+                await TickAsync(stoppingToken);
             }
             catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
             {
@@ -82,13 +74,24 @@ public sealed class NotificationDispatchService : BackgroundService
         }
     }
 
+    /// <summary>One pass: new alert transitions, due escalations, then everything in the outbox that is due.</summary>
+    internal async Task TickAsync(CancellationToken cancellationToken)
+    {
+        DrainEvents();
+        ProcessEscalations();
+        await ProcessOutboxAsync(DateTimeOffset.UtcNow, cancellationToken);
+    }
+
     private void DrainEvents()
     {
         while (_spooler.TryDequeue(out var notificationEvent))
         {
             try
             {
-                _pending.AddRange(BuildDeliveries(notificationEvent));
+                foreach (var entry in BuildDeliveries(notificationEvent))
+                {
+                    _outbox.Add(entry);
+                }
             }
             catch (Exception ex)
             {
@@ -97,9 +100,9 @@ public sealed class NotificationDispatchService : BackgroundService
         }
     }
 
-    private List<NotificationDelivery> BuildDeliveries(AlertNotificationEvent notificationEvent)
+    private List<NotificationOutboxEntry> BuildDeliveries(AlertNotificationEvent notificationEvent)
     {
-        var deliveries = new List<NotificationDelivery>();
+        var deliveries = new List<NotificationOutboxEntry>();
         var workspace = _workspaceStore.Workspace;
         if (workspace.NotificationRules.Count == 0)
         {
@@ -172,7 +175,8 @@ public sealed class NotificationDispatchService : BackgroundService
                 continue;
             }
 
-            deliveries.Add(delivery);
+            deliveries.Add(NotificationOutboxEntry.From(rule.Id, route, context, delivery, notificationEvent.AlertId,
+                notificationEvent.Transition == NotificationTransition.Raised, NotificationDeliveryFactory.IsPhoneRoute(route, workspace), null, now));
 
             // Update flap/cooldown state now that a notification is queued for this (rule, element).
             if (notificationEvent.Transition == NotificationTransition.Raised)
@@ -287,7 +291,8 @@ public sealed class NotificationDispatchService : BackgroundService
                         continue;
                     }
 
-                    _pending.Add(delivery);
+                    _outbox.Add(NotificationOutboxEntry.From(rule.Id, route, context, delivery, alert.Id, raised: true,
+                        NotificationDeliveryFactory.IsPhoneRoute(route, workspace), $"escalation {level}", now));
                     _logger.LogInformation("Escalation {Level} of rule {Rule} for {Element} queued - unacknowledged for {Minutes} min",
                         level, rule.Name, alert.ElementPath, (int)(now - alert.FirstSeenUtc).TotalMinutes);
                 }
@@ -295,23 +300,50 @@ public sealed class NotificationDispatchService : BackgroundService
         }
     }
 
-    private async Task ProcessPendingAsync(CancellationToken cancellationToken)
+    /// <summary>
+    /// Sends what is due in the outbox, oldest first. Each attempt builds the delivery afresh from the entry's route and
+    /// values (the current sender, its current secret, the current cloud link). A failing entry falls back to its rule's
+    /// fallback sender once it has failed for long enough - checked every tick, not only after an attempt, so the
+    /// fallback is not held back by the backoff - and is given up by <see cref="NotificationRetry.GiveUpReason"/>.
+    /// </summary>
+    internal async Task ProcessOutboxAsync(DateTimeOffset now, CancellationToken cancellationToken)
     {
-        var now = DateTimeOffset.UtcNow;
-        for (var i = _pending.Count - 1; i >= 0; i--)
+        if (_outbox.Count == 0)
         {
-            var delivery = _pending[i];
-            if (delivery.NextAttemptUtc > now)
+            return;
+        }
+
+        var workspace = _workspaceStore.Workspace;
+        foreach (var entry in _outbox.Snapshot())
+        {
+            var rule = entry.RuleId is Guid ruleId ? workspace.NotificationRules.FirstOrDefault(candidate => candidate.Id == ruleId) : null;
+            if (entry.Attempt > 0)
+            {
+                QueueFallbackIfDue(entry, rule, workspace, now);
+            }
+
+            if (entry.NextAttemptUtc > now)
             {
                 continue;
             }
 
-            var what = delivery.Label is null ? delivery.Transport.ToString().ToLowerInvariant() : $"{delivery.Transport.ToString().ToLowerInvariant()}, {delivery.Label}";
+            var what = entry.Label is null ? entry.Transport.ToString().ToLowerInvariant() : $"{entry.Transport.ToString().ToLowerInvariant()}, {entry.Label}";
+            var (delivery, problem) = _deliveryFactory.Create(entry.Route, entry.Context(), workspace, entry.Label);
+            if (delivery is null)
+            {
+                // The rule's sender or receiver changed so that it cannot go out any more (deleted, switched off, the
+                // cloud relay turned off) - asking again will not help.
+                _outbox.Remove(entry.Id);
+                _logger.LogError("Notification ({What}) for rule {Rule} to {Recipient} was dropped: {Problem}", what, entry.Route.RuleName, entry.RecipientLabel, problem);
+                continue;
+            }
+
             try
             {
                 await _transport.SendAsync(delivery, cancellationToken);
-                _pending.RemoveAt(i);
-                _logger.LogInformation("Notification ({What}) sent to {Recipient} for rule {Rule}", what, delivery.RecipientLabel, delivery.RuleName);
+                _outbox.Remove(entry.Id);
+                _logger.LogInformation("Notification ({What}) sent to {Recipient} for rule {Rule}{Late}", what, delivery.RecipientLabel, delivery.RuleName,
+                    entry.Attempt > 0 ? $" - after {entry.Attempt + 1} attempts, {FormatAge(now - entry.CreatedUtc)} late" : string.Empty);
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {
@@ -319,29 +351,83 @@ public sealed class NotificationDispatchService : BackgroundService
             }
             catch (NotificationDeliveryException ex) when (!ex.Retryable)
             {
-                // An answer that will not change by asking again (a 4xx): say so now instead of 40 minutes later.
-                _pending.RemoveAt(i);
+                // An answer that will not change by asking again (a 4xx): say so now instead of hours later.
+                _outbox.Remove(entry.Id);
                 _logger.LogError("Notification ({What}) to {Recipient} for rule {Rule} was refused - not retried: {Error}",
                     what, delivery.RecipientLabel, delivery.RuleName, ex.Message);
             }
             catch (Exception ex)
             {
-                delivery.Attempt++;
-                if (delivery.Attempt >= RetryBackoff.Length)
+                entry.Attempt++;
+                entry.LastError = ex.Message;
+                bool? alertCurrent = entry.AlertId is Guid alertId && workspace.Alerts.FirstOrDefault(alert => alert.Id == alertId) is { } alert
+                    ? alert.IsActive && !alert.IsAcknowledged && !alert.IsRecovered
+                    : null;
+                var reason = NotificationRetry.GiveUpReason(entry.CreatedUtc, now, entry.Phone, entry.Raised, alertCurrent);
+                if (reason is not null)
                 {
-                    _pending.RemoveAt(i);
-                    _logger.LogError("Notification ({What}) to {Recipient} for rule {Rule} failed after {Attempts} attempts - giving up: {Error}",
-                        what, delivery.RecipientLabel, delivery.RuleName, delivery.Attempt, ex.Message);
+                    _outbox.Remove(entry.Id);
+                    _logger.LogError("Notification ({What}) to {Recipient} for rule {Rule} given up after {Attempts} attempts - {Reason}: {Error}",
+                        what, delivery.RecipientLabel, delivery.RuleName, entry.Attempt, reason, ex.Message);
+                    continue;
                 }
-                else
+
+                var delay = NotificationRetry.DelayBefore(entry.Attempt);
+                entry.NextAttemptUtc = now + delay;
+                QueueFallbackIfDue(entry, rule, workspace, now);
+                _outbox.Update(entry);
+                // Every attempt while the backoff is short, then only every few - a day of a dead cloud is 50 lines, not a wall.
+                if (entry.Attempt <= 5 || entry.Attempt % 6 == 0)
                 {
-                    delivery.NextAttemptUtc = now + RetryBackoff[delivery.Attempt];
                     _logger.LogWarning("Notification ({What}) to {Recipient} for rule {Rule} failed (attempt {Attempt}); retrying in {Delay}: {Error}",
-                        what, delivery.RecipientLabel, delivery.RuleName, delivery.Attempt, RetryBackoff[delivery.Attempt], ex.Message);
+                        what, delivery.RecipientLabel, delivery.RuleName, entry.Attempt, delay, ex.Message);
                 }
             }
         }
     }
+
+    /// <summary>The rule's fallback: once a notification has failed for the rule's fallback minutes, a copy goes through the
+    /// fallback sender (to the fallback receiver, else the rule's own) - once. The original keeps being tried.</summary>
+    private void QueueFallbackIfDue(NotificationOutboxEntry entry, NotificationRule? rule, MonitoringWorkspaceSnapshot workspace, DateTimeOffset now)
+    {
+        if (entry.IsFallback || entry.FallbackQueued || rule is null || !NotificationFallback.IsDue(rule, entry.CreatedUtc, now))
+        {
+            return;
+        }
+
+        entry.FallbackQueued = true;
+        _outbox.Update(entry);
+
+        var route = entry.Route with
+        {
+            SenderId = rule.FallbackSenderId,
+            ReceiverId = rule.FallbackReceiverId ?? entry.Route.ReceiverId,
+            LegacyRecipient = rule.FallbackReceiverId is null ? entry.Route.LegacyRecipient : null
+        };
+        var context = entry.Context();
+        var label = entry.Label is null ? "fallback" : $"{entry.Label}, fallback";
+        var phone = NotificationDeliveryFactory.IsPhoneRoute(route, workspace);
+        if (phone && !NotificationSeverity.IsCritical(context))
+        {
+            return; // SMS and calls stay for critical problems, as fallback too.
+        }
+
+        var (delivery, problem) = _deliveryFactory.Create(route, context, workspace, label);
+        if (delivery is null)
+        {
+            _logger.LogWarning("The fallback of rule {Rule} could not be used: {Problem}", rule.Name, problem);
+            return;
+        }
+
+        var fallback = NotificationOutboxEntry.From(rule.Id, route, context, delivery, entry.AlertId, entry.Raised, phone, label, now);
+        fallback.IsFallback = true;
+        _outbox.Add(fallback);
+        _logger.LogWarning("Notification ({Transport}) to {Recipient} for rule {Rule} has failed for {Minutes} min ({Error}) - sending it via the fallback to {Fallback}",
+            entry.Transport.ToString().ToLowerInvariant(), entry.RecipientLabel, rule.Name, (int)(now - entry.CreatedUtc).TotalMinutes, entry.LastError, delivery.RecipientLabel);
+    }
+
+    private static string FormatAge(TimeSpan age) =>
+        age.TotalMinutes < 1 ? $"{(int)age.TotalSeconds} s" : age.TotalHours < 1 ? $"{(int)age.TotalMinutes} min" : $"{age.TotalHours:0.#} h";
 
     private static NotificationTemplateContext BuildContext(
         AlertNotificationEvent notificationEvent,

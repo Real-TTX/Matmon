@@ -56,6 +56,16 @@ public sealed class NotificationRule
     /// <summary>Who else hears about an alert nobody acknowledges (see <see cref="NotificationEscalation"/>). Empty = no
     /// escalation.</summary>
     public List<NotificationEscalationStep> Escalations { get; set; } = [];
+
+    /// <summary>Where a notification of this rule goes instead when it could not be delivered for
+    /// <see cref="FallbackAfterMinutes"/> minutes (the Matmon Cloud unreachable, an SMTP server down): another sender,
+    /// and optionally another receiver (null = the rule's own). Null = no fallback. The original keeps being retried.</summary>
+    public Guid? FallbackSenderId { get; set; }
+
+    public Guid? FallbackReceiverId { get; set; }
+
+    /// <summary>Minutes of failed attempts before the fallback goes out. Null = <see cref="NotificationFallback.DefaultAfterMinutes"/>.</summary>
+    public int? FallbackAfterMinutes { get; set; }
 }
 
 /// <summary>

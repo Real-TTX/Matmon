@@ -17,6 +17,10 @@
     List<SelectListItem> SameAsRule(IEnumerable<SelectListItem> options) =>
         [new SelectListItem("Same as the rule", string.Empty), .. options.Where(option => !string.IsNullOrEmpty(option.Value)).Select(option => new SelectListItem(option.Text, option.Value))];
 
+    // The fallback sender: none (empty value) or one of the senders.
+    List<SelectListItem> NoFallback(IEnumerable<SelectListItem> options) =>
+        [new SelectListItem("No fallback", string.Empty), .. options.Where(option => !string.IsNullOrEmpty(option.Value)).Select(option => new SelectListItem(option.Text, option.Value))];
+
     // The placeholders and the preview, the same for the create and the edit form (beside each other, under the templates).
     void RenderTemplateHelp()
     {
@@ -154,6 +158,28 @@
         </section>
 
         <section class="mat-card">
+            <div class="mat-card__head">@MatUi.Icon("refresh")<h2 class="mat-card__title">If it cannot be delivered</h2><span class="mat-text-muted mm-push-end">optional</span></div>
+            <div class="mat-card__body mat-stack">
+                <p class="mat-muted">A notification that cannot go out is tried again for up to 24 hours (an SMS or a call up to 4 hours, while its alert is open). After the minutes below it also goes through the fallback sender - e.g. by e-mail when Matmon Cloud cannot be reached.</p>
+                <div class="mat-form__grid mat-form__grid--3">
+                    <div class="mat-field">
+                        <label class="mat-label" asp-for="NewNotificationRule.FallbackSenderId">Fallback sender</label>
+                        <select asp-for="NewNotificationRule.FallbackSenderId" class="mat-select" asp-items="NoFallback(Model.NewNotificationRule.SenderOptions)"></select>
+                    </div>
+                    <div class="mat-field">
+                        <label class="mat-label" asp-for="NewNotificationRule.FallbackReceiverId">Fallback receiver</label>
+                        <select asp-for="NewNotificationRule.FallbackReceiverId" class="mat-select" asp-items="SameAsRule(Model.NewNotificationRule.ReceiverOptions)"></select>
+                    </div>
+                    <div class="mat-field">
+                        <label class="mat-label" asp-for="NewNotificationRule.FallbackAfterMinutes">After (minutes)</label>
+                        <input asp-for="NewNotificationRule.FallbackAfterMinutes" type="number" min="1" max="@NotificationFallback.MaxAfterMinutes" class="mat-input mat-mono" placeholder="@NotificationFallback.DefaultAfterMinutes" data-msg-range="1 minute to 24 hours." />
+                        <span class="mat-error" aria-live="polite"></span>
+                    </div>
+                </div>
+            </div>
+        </section>
+
+        <section class="mat-card">
             <div class="mat-card__head">@MatUi.Icon("file-text")<h2 class="mat-card__title">Message templates</h2></div>
             <div class="mat-card__body mat-form">
                 <p class="mat-muted">Use <code>{{...}}</code> in text and <code>{{{...}}}</code> for raw HTML snippets.</p>
@@ -272,6 +298,28 @@ else
                         </div>
                     </div>
                 }
+            </div>
+        </section>
+
+        <section class="mat-card">
+            <div class="mat-card__head">@MatUi.Icon("refresh")<h2 class="mat-card__title">If it cannot be delivered</h2><span class="mat-text-muted mm-push-end">optional</span></div>
+            <div class="mat-card__body mat-stack">
+                <p class="mat-muted">A notification that cannot go out is tried again for up to 24 hours (an SMS or a call up to 4 hours, while its alert is open). After the minutes below it also goes through the fallback sender - e.g. by e-mail when Matmon Cloud cannot be reached.</p>
+                <div class="mat-form__grid mat-form__grid--3">
+                    <div class="mat-field">
+                        <label class="mat-label" asp-for="NotificationRuleEditor.FallbackSenderId">Fallback sender</label>
+                        <select asp-for="NotificationRuleEditor.FallbackSenderId" class="mat-select" asp-items="NoFallback(Model.NotificationRuleEditor.SenderOptions)"></select>
+                    </div>
+                    <div class="mat-field">
+                        <label class="mat-label" asp-for="NotificationRuleEditor.FallbackReceiverId">Fallback receiver</label>
+                        <select asp-for="NotificationRuleEditor.FallbackReceiverId" class="mat-select" asp-items="SameAsRule(Model.NotificationRuleEditor.ReceiverOptions)"></select>
+                    </div>
+                    <div class="mat-field">
+                        <label class="mat-label" asp-for="NotificationRuleEditor.FallbackAfterMinutes">After (minutes)</label>
+                        <input asp-for="NotificationRuleEditor.FallbackAfterMinutes" type="number" min="1" max="@NotificationFallback.MaxAfterMinutes" class="mat-input mat-mono" placeholder="@NotificationFallback.DefaultAfterMinutes" data-msg-range="1 minute to 24 hours." />
+                        <span class="mat-error" aria-live="polite"></span>
+                    </div>
+                </div>
             </div>
         </section>
 
