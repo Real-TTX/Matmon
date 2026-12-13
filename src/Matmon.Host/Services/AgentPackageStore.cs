@@ -181,25 +181,50 @@ public sealed partial class AgentPackageStore : IDisposable
             throw new AgentPackageUnavailableException(catalog.Problem ?? $"The agent feed offers no package for {platform.DisplayName}.", notFound: false);
         }
 
-        var manifest = _manifest!;
-        var entry = manifest.Packages.First(candidate => string.Equals(candidate.RuntimeId, platform.RuntimeId, StringComparison.OrdinalIgnoreCase));
-        var target = CachePath(manifest.Version, entry.File);
         var gate = _downloads.GetOrAdd(platform.RuntimeId, _ => new SemaphoreSlim(1, 1));
         await gate.WaitAsync(cancellationToken);
         try
         {
-            if (File.Exists(target) && string.Equals(Sha256(new FileInfo(target)), entry.Sha256, StringComparison.OrdinalIgnoreCase))
+            try
             {
-                return Cached(platform, manifest, entry, target);
+                return await FetchAsync(platform, _manifest!, cancellationToken);
             }
+            catch (AgentPackageUnavailableException ex) when (ex.ChecksumMismatch && !cancellationToken.IsCancellationRequested)
+            {
+                // The rolling channel was published again after the manifest was read (it is kept 30 min, and a mirror
+                // may still have served the previous one): the files are the new build, the manifest names the old. Read
+                // the manifest afresh and try once more - a file that still does not match it is refused for good.
+                var stale = _manifest;
+                _manifestFetchedUtc = DateTimeOffset.MinValue;
+                _retryManifestUtc = DateTimeOffset.MinValue;
+                var fresh = await GetManifestAsync(cancellationToken);
+                if (fresh is null || ReferenceEquals(fresh, stale) || fresh.Packages.All(candidate => !string.Equals(candidate.RuntimeId, platform.RuntimeId, StringComparison.OrdinalIgnoreCase)))
+                {
+                    throw;
+                }
 
-            await DownloadAsync(platform, manifest, entry, target, cancellationToken);
-            return Cached(platform, manifest, entry, target);
+                _logger?.LogInformation("The agent for {RuntimeId} did not match the manifest of {Old} - read the manifest again ({New}) and retrying",
+                    platform.RuntimeId, stale?.Version, fresh.Version);
+                return await FetchAsync(platform, fresh, cancellationToken);
+            }
         }
         finally
         {
             gate.Release();
         }
+    }
+
+    private async Task<AgentPackage> FetchAsync(AgentPlatform platform, AgentFeedManifest manifest, CancellationToken cancellationToken)
+    {
+        var entry = manifest.Packages.First(candidate => string.Equals(candidate.RuntimeId, platform.RuntimeId, StringComparison.OrdinalIgnoreCase));
+        var target = CachePath(manifest.Version, entry.File);
+        if (File.Exists(target) && string.Equals(Sha256(new FileInfo(target)), entry.Sha256, StringComparison.OrdinalIgnoreCase))
+        {
+            return Cached(platform, manifest, entry, target);
+        }
+
+        await DownloadAsync(platform, manifest, entry, target, cancellationToken);
+        return Cached(platform, manifest, entry, target);
     }
 
     private AgentPackage Cached(AgentPlatform platform, AgentFeedManifest manifest, AgentFeedPackage entry, string path) =>
@@ -279,7 +304,7 @@ public sealed partial class AgentPackageStore : IDisposable
                 if (!string.Equals(actual, entry.Sha256, StringComparison.OrdinalIgnoreCase))
                 {
                     throw new AgentPackageUnavailableException(
-                        $"The downloaded agent for {platform.DisplayName} does not match the feed's manifest (sha256 {actual[..12]}…, expected {entry.Sha256[..Math.Min(12, entry.Sha256.Length)]}…) - refused.", notFound: false);
+                        $"The downloaded agent for {platform.DisplayName} does not match the feed's manifest (sha256 {actual[..12]}…, expected {entry.Sha256[..Math.Min(12, entry.Sha256.Length)]}…) - refused.", notFound: false, checksumMismatch: true);
                 }
 
                 // The same rule as the agent's own update: a signature that is there must be valid, always.
@@ -593,7 +618,10 @@ public sealed record AgentCatalog(IReadOnlyList<AgentPackage> Packages, string? 
 }
 
 /// <summary>A package cannot be handed out - the message is meant for the person who asked.</summary>
-public sealed class AgentPackageUnavailableException(string message, bool notFound) : Exception(message)
+public sealed class AgentPackageUnavailableException(string message, bool notFound, bool checksumMismatch = false) : Exception(message)
 {
     public bool NotFound { get; } = notFound;
+
+    /// <summary>The file came in whole but is not the one the manifest names - usually the manifest is the stale part.</summary>
+    public bool ChecksumMismatch { get; } = checksumMismatch;
 }

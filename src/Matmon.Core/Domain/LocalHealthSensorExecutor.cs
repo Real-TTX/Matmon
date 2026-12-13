@@ -6,12 +6,12 @@ using System.Runtime.Versioning;
 namespace Matmon.Core.Domain;
 
 /// <summary>
-/// The machine the probe runs on, measured from the inside: CPU, memory, disks, uptime (and load on Linux).
+/// The machine the probe runs on, measured from the inside: CPU, memory, disks, uptime (and load on Linux and macOS).
 ///
 /// Every other health sensor reaches its target from the outside - WinRM, SSH, SNMP, an API - and so needs
 /// network access, a listener on the target and credentials. An AGENT already sits on the machine it
 /// monitors, so for its own host none of that is needed: this reads the OS directly (Windows: GetSystemTimes /
-/// GlobalMemoryStatusEx, Linux: /proc) and needs no target and no credential. Run by the primary it measures
+/// GlobalMemoryStatusEx, Linux: /proc, macOS: the Mach host statistics) and needs no target and no credential. Run by the primary it measures
 /// the primary's own box (in Docker: the container's view of the host), by a Docker probe that container.
 ///
 /// Channel keys match the channel families (cpu / memoryUsedPercent / diskUsedPercent), so a multi-graph
@@ -64,7 +64,7 @@ public sealed class LocalHealthSensorExecutor : ISensorExecutor
                 channels.Add(Number("uptimeHours", "Uptime", Math.Round(uptime.TotalHours, 1), "h"));
             }
 
-            if (OperatingSystem.IsLinux() && ReadLinuxLoad() is { } load)
+            if (ReadLoad() is { } load)
             {
                 channels.Add(Number("load1", "Load (1 min)", load, null));
             }
@@ -135,7 +135,23 @@ public sealed class LocalHealthSensorExecutor : ISensorExecutor
             return ParseProcStat(File.ReadLines("/proc/stat").FirstOrDefault());
         }
 
+        if (OperatingSystem.IsMacOS())
+        {
+            return ReadMacCpuTimes();
+        }
+
         return null;
+    }
+
+    // HOST_CPU_LOAD_INFO: ticks per state, CPU_STATE_USER / SYSTEM / IDLE / NICE.
+    [SupportedOSPlatform("macos")]
+    private static (ulong Idle, ulong Total)? ReadMacCpuTimes()
+    {
+        var ticks = new uint[4];
+        var count = 4u;
+        return host_statistics(mach_host_self(), HostCpuLoadInfo, ticks, ref count) == 0 && count >= 4
+            ? (ticks[2], ticks.Aggregate(0UL, (sum, tick) => sum + tick))
+            : null;
     }
 
     /// <summary>
@@ -192,7 +208,47 @@ public sealed class LocalHealthSensorExecutor : ISensorExecutor
             return ParseMemInfo(File.ReadAllText("/proc/meminfo"));
         }
 
+        if (OperatingSystem.IsMacOS())
+        {
+            return ReadMacMemory();
+        }
+
         return null;
+    }
+
+    [SupportedOSPlatform("macos")]
+    private static (ulong TotalBytes, ulong AvailableBytes)? ReadMacMemory()
+    {
+        var host = mach_host_self();
+        var vm = new uint[HostVmInfo64Count];
+        var count = (uint)HostVmInfo64Count;
+        if (host_statistics64(host, HostVmInfo64, vm, ref count) != 0 || host_page_size(host, out var pageSize) != 0)
+        {
+            return null;
+        }
+
+        var size = (nint)sizeof(ulong);
+        return sysctlbyname("hw.memsize", out var total, ref size, IntPtr.Zero, 0) == 0
+            ? MacMemory(vm, pageSize, total)
+            : null;
+    }
+
+    /// <summary>
+    /// macOS memory as Activity Monitor counts it: USED = app memory (internal pages minus purgeable) + wired + compressed;
+    /// the rest - free, file cache, purgeable - is available. <paramref name="vm"/> is vm_statistics64 read as 32-bit words:
+    /// wire_count at 3, purgeable_count at 22, compressor_page_count at 32, internal_page_count at 35 (nine 64-bit counters,
+    /// zero_fill_count to purges, sit between wire_count and purgeable_count).
+    /// </summary>
+    public static (ulong TotalBytes, ulong AvailableBytes)? MacMemory(IReadOnlyList<uint> vm, ulong pageSize, ulong totalBytes)
+    {
+        if (vm.Count < 36 || pageSize == 0 || totalBytes == 0)
+        {
+            return null;
+        }
+
+        var appPages = vm[35] > vm[22] ? vm[35] - (ulong)vm[22] : 0UL;
+        var used = Math.Min((appPages + vm[3] + vm[32]) * pageSize, totalBytes);
+        return (totalBytes, totalBytes - used);
     }
 
     /// <summary>
@@ -309,9 +365,15 @@ public sealed class LocalHealthSensorExecutor : ISensorExecutor
         return TimeSpan.FromMilliseconds(Environment.TickCount64);
     }
 
-    private static double? ReadLinuxLoad()
+    private static double? ReadLoad()
     {
-        if (!File.Exists("/proc/loadavg"))
+        if (OperatingSystem.IsMacOS())
+        {
+            var averages = new double[3];
+            return getloadavg(averages, 3) >= 1 ? Math.Round(averages[0], 2) : null;
+        }
+
+        if (!OperatingSystem.IsLinux() || !File.Exists("/proc/loadavg"))
         {
             return null;
         }
@@ -349,6 +411,28 @@ public sealed class LocalHealthSensorExecutor : ISensorExecutor
     [DllImport("kernel32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool GlobalMemoryStatusEx(ref MemoryStatusEx buffer);
+
+    private const int HostCpuLoadInfo = 3;
+    private const int HostVmInfo64 = 4;
+    private const int HostVmInfo64Count = 38;
+
+    [DllImport("libSystem.dylib")]
+    private static extern uint mach_host_self();
+
+    [DllImport("libSystem.dylib")]
+    private static extern int host_statistics(uint host, int flavor, [Out] uint[] info, ref uint count);
+
+    [DllImport("libSystem.dylib")]
+    private static extern int host_statistics64(uint host, int flavor, [Out] uint[] info, ref uint count);
+
+    [DllImport("libSystem.dylib")]
+    private static extern int host_page_size(uint host, out ulong pageSize);
+
+    [DllImport("libSystem.dylib")]
+    private static extern int sysctlbyname(string name, out ulong value, ref nint length, IntPtr newValue, nint newLength);
+
+    [DllImport("libSystem.dylib")]
+    private static extern int getloadavg([Out] double[] averages, int count);
 
     [StructLayout(LayoutKind.Sequential)]
     private struct MemoryStatusEx

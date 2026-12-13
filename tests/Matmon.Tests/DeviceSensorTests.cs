@@ -660,6 +660,16 @@ public sealed class DeviceSensorTests
 
         Assert.True(result.State != SensorState.Critical, result.Message);
         Assert.Matches(@"^\d+ VMs?: \d+ running", result.Message);
+
+        // scripts/hyperv-test.ps1 names its test VM and whether it is running right now: then its channels must be there.
+        if (Environment.GetEnvironmentVariable("MATMON_HYPERV_VM") is { Length: > 0 } vm)
+        {
+            Assert.Contains(result.Channels, channel => channel.Label.Contains(vm, StringComparison.OrdinalIgnoreCase));
+            if (int.TryParse(Environment.GetEnvironmentVariable("MATMON_HYPERV_RUNNING"), out var running))
+            {
+                Assert.Equal(running, Channel(result, "vmrunning"));
+            }
+        }
     }
 
     private static double? Channel(SensorExecutionResult result, string key) => result.Channels.SingleOrDefault(channel => channel.Key == key)?.Value;

@@ -43,6 +43,15 @@
     <DebugType>none</DebugType>
   </PropertyGroup>
 
+  <!--
+    Linux packages run without ICU: a minimal Debian / Ubuntu server or a container often has no libicu, and the
+    runtime then aborts at the first culture lookup - the agent died during "install" before it had enrolled (found on
+    a real Debian 12 on 2026-12-13). The agent formats and parses invariantly anyway; Windows and macOS bring ICU.
+  -->
+  <PropertyGroup Condition="$(RuntimeIdentifier.StartsWith('linux'))">
+    <InvariantGlobalization>true</InvariantGlobalization>
+  </PropertyGroup>
+
   <ItemGroup>
     <InternalsVisibleTo Include="Matmon.Tests" />
   </ItemGroup>

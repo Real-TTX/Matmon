@@ -93,6 +93,30 @@ public sealed class AgentPackageFeedTests : IDisposable
     }
 
     [Fact]
+    public async Task AChannelPublishedAgainAfterTheManifestWasReadIsFetchedWithTheNewManifest()
+    {
+        // Read while the previous build was on the channel (cached 30 min) ...
+        var previous = Encoding.UTF8.GetBytes("previous linux agent build");
+        var stale = JsonSerializer.Serialize(new
+        {
+            version = "nightly-499-20261029-0100",
+            packages = new object[] { new { runtimeId = "linux-x64", file = "matmon-agent-linux-x64", size = previous.Length, sha256 = Sha(previous), signature = (string?)null } }
+        });
+        var feed = FeedWith(stale);
+        using var store = NewStore(feed);
+        await store.GetCatalogAsync(CancellationToken.None);
+
+        // ... then the channel was published again: new files, new manifest (found on a real instance, 2026-12-13).
+        feed.Files[$"{Feed}/matmon-agent.json"] = Encoding.UTF8.GetBytes(Manifest());
+
+        var package = await store.GetFileAsync("linux-x64", CancellationToken.None);
+
+        Assert.Equal(_linux, File.ReadAllBytes(package.FilePath!));
+        Assert.Equal(Version, package.Version);
+        Assert.Equal(2, feed.Requests.Count(request => request.EndsWith("matmon-agent.json", StringComparison.Ordinal)));
+    }
+
+    [Fact]
     public async Task APackageWithABadSignatureIsRefused()
     {
         using var other = ECDsa.Create(ECCurve.NamedCurves.nistP256);
@@ -223,6 +247,8 @@ public sealed class AgentPackageFeedTests : IDisposable
 
     private sealed class StandInFeed(Dictionary<string, byte[]> files) : HttpMessageHandler
     {
+        public Dictionary<string, byte[]> Files { get; } = files;
+
         public List<string> Requests { get; } = [];
 
         public bool Offline { get; init; }

@@ -35,6 +35,24 @@ public sealed class LocalHealthSensorTests
     }
 
     [Fact]
+    public void MacMemoryCountsLikeActivityMonitor()
+    {
+        // 16 GB, 16 KB pages: 300 000 internal pages of which 20 000 purgeable, 50 000 wired, 30 000 compressed.
+        var vm = new uint[38];
+        vm[3] = 50_000;
+        vm[22] = 20_000;
+        vm[32] = 30_000;
+        vm[35] = 300_000;
+        vm[0] = 400_000; // free and cached pages count as available, whatever they say
+
+        var memory = LocalHealthSensorExecutor.MacMemory(vm, 16_384, 16UL * 1024 * 1024 * 1024);
+
+        Assert.NotNull(memory);
+        Assert.Equal((280_000UL + 50_000 + 30_000) * 16_384, memory.Value.TotalBytes - memory.Value.AvailableBytes);
+        Assert.Null(LocalHealthSensorExecutor.MacMemory(new uint[10], 16_384, 1));
+    }
+
+    [Fact]
     public void MemInfoUsesAvailableNotFree()
     {
         var parsed = LocalHealthSensorExecutor.ParseMemInfo("""
