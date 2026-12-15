@@ -1,0 +1,465 @@
+using System.Globalization;
+using System.Security.Claims;
+using System.Text.Json;
+using Matmon.Core.Domain;
+using Matmon.Probe;
+
+namespace Matmon.Host.Services.Api;
+
+/// <summary>The body of <c>POST /api/app/v1/device/start</c>.</summary>
+public sealed record AppDeviceStartRequest(string? Client = null, string? DeviceName = null);
+
+/// <summary>The body of <c>POST /api/app/v1/device/poll</c>.</summary>
+public sealed record AppDevicePollRequest(string? DeviceCode = null);
+
+/// <summary>The body of <c>POST /api/app/v1/alerts/{id}/ack</c>.</summary>
+public sealed record AppAcknowledgeRequest(string? Note = null);
+
+/// <summary>Who calls the app API: an enabled user, and the app (null when the call came through the cloud tunnel).</summary>
+public sealed record AppCaller(MatmonUser User, AppDevice? Device);
+
+/// <summary>
+/// The app API of the instance (<c>/api/app/v1</c>, Primary only) for the native apps (MatmonMobile): device sign-in, the
+/// signed-in user, an overview, the alerts, the tree, a sensor with its history, and - with the right role, by the same rules
+/// as the web UI - acknowledging an alert and starting a check. A call is authenticated by an app token
+/// (<c>Authorization: Bearer mma_...</c>, see <see cref="AppDevice"/>) or by having come through the instance's own cloud
+/// tunnel with the cloud's trusted identity assertion (Matmon.Cloud's app proxy) - never by a cookie, so a browser page cannot
+/// drive it. Kept apart from the endpoint mapping (<see cref="AppApiEndpoints"/>) so it is tested without a web host; every
+/// answer is an <see cref="ApiAnswer"/>, errors <c>{ error, message }</c>, times ISO-8601 UTC to the second ("...Z").
+/// </summary>
+public sealed class AppApi(
+    IMonitoringWorkspaceStore store,
+    IDashboardSnapshotProvider? dashboard = null,
+    Func<IReadOnlyCollection<Guid>, int>? wakeSensors = null)
+{
+    /// <summary>A history answer has at most this many points (averaged buckets).</summary>
+    public const int MaxHistoryPoints = 300;
+
+    /// <summary>Raw checks read for one history answer at most (a week of 30-second checks is ~20 000).</summary>
+    private const int MaxHistoryRaw = 50_000;
+
+    // ---- authentication ---------------------------------------------------------------------------------------------
+
+    /// <summary>
+    /// The caller of a request: an app token in <paramref name="authorization"/> wins; without one, the principal is accepted
+    /// only when <paramref name="trustedTunnel"/> says it was made from the cloud's trusted assertion (never a cookie). A
+    /// disabled or deleted user is refused like an unknown token.
+    /// </summary>
+    public static (ApiAnswer? Refusal, AppCaller? Caller) Authenticate(IMonitoringWorkspaceStore store, string? authorization, bool trustedTunnel, ClaimsPrincipal? principal)
+    {
+        var secret = AppDeviceSecret.FromAuthorization(authorization);
+        if (secret is not null)
+        {
+            var check = store.CheckAppDeviceToken(secret);
+            return check.Result == AppDeviceCheckResult.Ok
+                ? (null, new AppCaller(check.User!, check.Device))
+                : (InvalidToken(), null);
+        }
+
+        if (trustedTunnel && principal is not null && MatmonSecurity.TryGetCurrentUserId(principal, out var userId))
+        {
+            return store.FindUser(userId) is { IsEnabled: true } user
+                ? (null, new AppCaller(user, null))
+                : (InvalidToken(), null);
+        }
+
+        return (ApiAnswer.Problem(401, "token_required", "Sign in to this instance with the app: Authorization: Bearer mma_..."), null);
+    }
+
+    private static ApiAnswer InvalidToken() =>
+        ApiAnswer.Problem(401, "invalid_token", "This app is not signed in any more (disconnected, or its user was disabled or removed). Sign in again.");
+
+    // ---- device sign-in ---------------------------------------------------------------------------------------------
+
+    public static ApiAnswer Start(AppDeviceSignIns signIns, AppDeviceStartRequest? request, string publicBase, DateTimeOffset now)
+    {
+        var started = signIns.Start(request?.Client, request?.DeviceName, now);
+        if (started is null)
+        {
+            return ApiAnswer.Problem(429, "too_many_requests", "Too many sign-ins are waiting - try again in a few minutes.");
+        }
+
+        return ApiAnswer.Ok(new
+        {
+            deviceCode = started.DeviceCode,
+            userCode = started.UserCode,
+            verificationUrl = $"{publicBase.TrimEnd('/')}/account/apps/link?code={started.UserCode}",
+            interval = started.Interval,
+            expiresIn = started.ExpiresIn
+        });
+    }
+
+    public ApiAnswer Poll(AppDeviceSignIns signIns, AppDevicePollRequest? request, DateTimeOffset now)
+    {
+        var poll = signIns.Poll(request?.DeviceCode, now);
+        switch (poll.Status)
+        {
+            case AppSignInStatus.Pending:
+                return ApiAnswer.Problem(428, "authorization_pending", "Waiting for the sign-in to be allowed on the instance.");
+            case AppSignInStatus.Denied:
+                return ApiAnswer.Problem(400, "access_denied", "The sign-in was refused.");
+            case AppSignInStatus.Approved:
+                var user = store.FindUser(poll.UserId!.Value);
+                if (user is not { IsEnabled: true })
+                {
+                    return ApiAnswer.Problem(400, "access_denied", "The account that allowed the sign-in is no longer active.");
+                }
+
+                AppDeviceIssue issue;
+                try
+                {
+                    issue = store.CreateAppDevice(user.Id, poll.DeviceName, poll.Client);
+                }
+                catch (InvalidOperationException)
+                {
+                    return ApiAnswer.Problem(400, "access_denied", "The account that allowed the sign-in is no longer active.");
+                }
+
+                return ApiAnswer.Ok(new { token = issue.Secret, accountName = AccountName(user) });
+            default:
+                return ApiAnswer.Problem(400, "expired_token", "The sign-in expired - start it again.");
+        }
+    }
+
+    /// <summary>The app disconnects itself: its AppDevice goes.</summary>
+    public ApiAnswer Disconnect(AppCaller caller) =>
+        caller.Device is { } device && store.RemoveAppDevice(device.Id, caller.User.Id)
+            ? ApiAnswer.Ok(new { ok = true })
+            : ApiAnswer.Problem(404, "not_found", "This call was not made with an app token, so there is no app to disconnect.");
+
+    // ---- reading ----------------------------------------------------------------------------------------------------
+
+    public static ApiAnswer Me(MatmonUser user) => ApiAnswer.Ok(new
+    {
+        email = AccountName(user),
+        name = string.IsNullOrWhiteSpace(user.Username) ? AccountName(user) : user.Username,
+        role = user.Role.ToString().ToLowerInvariant(),
+        canAcknowledge = CanAcknowledge(user),
+        canCheck = CanCheck(user)
+    });
+
+    public ApiAnswer Status(DateTimeOffset now)
+    {
+        var snapshot = Snapshot();
+        var probes = snapshot.Probes.Where(probe => !probe.IsAgent).ToList();
+        return ApiAnswer.Ok(new
+        {
+            instanceName = snapshot.WorkspaceName,
+            version = MatmonVersion.Current,
+            generatedUtc = Utc(now),
+            alerts = new
+            {
+                open = snapshot.ActiveAlertCount,
+                acknowledged = snapshot.AcknowledgedAlertCount,
+                error = snapshot.ErrorAlertCount,
+                warning = snapshot.WarningAlertCount
+            },
+            sensors = new
+            {
+                total = snapshot.SensorCount,
+                ok = snapshot.HealthySensorCount,
+                warning = snapshot.WarningSensorCount,
+                error = snapshot.ErrorSensorCount,
+                acknowledged = snapshot.AcknowledgedSensorCount,
+                paused = snapshot.PausedSensorCount,
+                unknown = snapshot.OtherSensorCount
+            },
+            probes = new
+            {
+                total = probes.Count,
+                online = probes.Count(probe => probe.ConnectionStateKey == "ok")
+            }
+        });
+    }
+
+    /// <summary>The active alerts, newest first; with <paramref name="all"/> also those resolved in the last 24 hours.</summary>
+    public ApiAnswer Alerts(bool all, DateTimeOffset now)
+    {
+        var since = now.AddHours(-24);
+        var items = store.Workspace.Alerts
+            .Where(alert => alert.IsActive || all && alert.ResolvedUtc >= since)
+            .OrderByDescending(alert => alert.FirstSeenUtc)
+            .ThenByDescending(alert => alert.LastSeenUtc)
+            .Select(AlertItem)
+            .ToList();
+        return ApiAnswer.Ok(new { items });
+    }
+
+    /// <summary>
+    /// The event log as the web Events page shows it (every signed-in role reads it), newest first: all events or one
+    /// element's, <paramref name="limit"/> 1..200 (default 50), and for paging only those before <paramref name="before"/>.
+    /// The app's times are whole seconds, so a <paramref name="before"/> without a fraction counts its whole second: a page may
+    /// repeat the last event(s) of the previous one (same id) but never skips one that shares its second.
+    /// </summary>
+    public ApiAnswer Events(int? limit, string? before, Guid? elementId)
+    {
+        DateTimeOffset? beforeUtc = null;
+        if (!string.IsNullOrWhiteSpace(before))
+        {
+            if (!DateTimeOffset.TryParse(before.Trim(), CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal, out var parsed))
+            {
+                return ApiAnswer.Problem(400, "bad_request", "before must be an ISO-8601 time, e.g. 2026-12-16T09:30:00Z.");
+            }
+
+            beforeUtc = parsed.Ticks % TimeSpan.TicksPerSecond == 0 ? parsed.AddSeconds(1) : parsed;
+        }
+
+        var take = Math.Clamp(limit ?? 50, 1, 200);
+        var items = store.GetEventsPage(elementId, beforeUtc, take).Select(entry => new
+        {
+            id = entry.Id,
+            timeUtc = Utc(entry.TimestampUtc),
+            kind = JsonNamingPolicy.CamelCase.ConvertName(entry.Kind.ToString()),
+            elementId = entry.ElementId,
+            elementKind = entry.ElementKind?.ToString().ToLowerInvariant(),
+            name = entry.ElementName,
+            path = string.IsNullOrWhiteSpace(entry.ElementPath) ? entry.ElementName : entry.ElementPath,
+            state = entry.State is { } state ? MonitoringStatePresentation.Key(state) : null,
+            message = entry.Message,
+            actor = string.IsNullOrWhiteSpace(entry.Actor) ? null : entry.Actor
+        }).ToList();
+        return ApiAnswer.Ok(new { items });
+    }
+
+    /// <summary>Every element flat in tree order with the state the web UI's tree shows (a container: its worst child).</summary>
+    public ApiAnswer Tree()
+    {
+        var snapshot = Snapshot();
+        var elements = store.GetAllElements().ToDictionary(element => element.Id);
+        var latest = store.GetLatestSensorObservations();
+        var items = snapshot.Nodes.Select(node =>
+        {
+            elements.TryGetValue(node.Id, out var element);
+            var sensor = element as SensorElement;
+            return new
+            {
+                id = node.Id,
+                parentId = element?.ParentId,
+                kind = node.Kind.ToString().ToLowerInvariant(),
+                name = node.Name,
+                state = node.StateKey,
+                message = string.IsNullOrWhiteSpace(node.StateMessage) ? null : node.StateMessage,
+                paused = sensor?.IsPaused ?? false,
+                lastCheckUtc = sensor is not null && latest.TryGetValue(sensor.Id, out var observation) ? Utc(observation.TimestampUtc) : null,
+                sensorType = sensor?.SensorTypeKey
+            };
+        }).ToList();
+        return ApiAnswer.Ok(new { items });
+    }
+
+    public ApiAnswer Sensor(Guid id, DateTimeOffset now)
+    {
+        if (store.FindElement(id) is not SensorElement sensor)
+        {
+            return NotFound("There is no sensor with that id.");
+        }
+
+        var byId = store.GetAllElements().ToDictionary(element => element.Id);
+        var latest = store.GetLatestObservation(sensor.Id);
+        var settings = store.GetSensorExecutionPlan(sensor.Id)?.EffectiveSettings ?? sensor.Settings;
+        var (state, message) = StateOf(sensor, latest, settings, now);
+        return ApiAnswer.Ok(new
+        {
+            id = sensor.Id,
+            name = sensor.Name,
+            path = McpServer.PathOf(sensor, byId),
+            sensorType = sensor.SensorTypeKey,
+            state,
+            message,
+            paused = sensor.IsPaused,
+            lastCheckUtc = latest is null ? null : Utc(latest.TimestampUtc),
+            intervalSeconds = (int)Math.Round(DashboardSnapshotProvider.EffectiveInterval(settings, sensor.SensorTypeKey).TotalSeconds),
+            channels = (latest?.Channels ?? []).Where(channel => !channel.IsVirtual).Select(channel => new
+            {
+                name = string.IsNullOrWhiteSpace(channel.Label) ? channel.Key : channel.Label,
+                value = channel.Value is { } value && double.IsFinite(value) ? value : (double?)null,
+                text = string.IsNullOrWhiteSpace(channel.Message) ? null : channel.Message,
+                unit = string.IsNullOrWhiteSpace(channel.Unit) ? null : channel.Unit,
+                state = channel.State is { } channelState
+                    ? MonitoringStatePresentation.Key(channelState)
+                    : latest!.State == SensorState.Healthy ? "ok" : "unknown"
+            }).ToList(),
+            alerts = store.GetElementAlerts(sensor.Id).Where(alert => alert.IsActive)
+                .OrderByDescending(alert => alert.FirstSeenUtc).Select(AlertItem).ToList()
+        });
+    }
+
+    /// <summary>The sensor's primary channel over the last <paramref name="hours"/> (1..168, default 24): raw checks, else the
+    /// statistics averages; at most <see cref="MaxHistoryPoints"/> points, averaged into equal time buckets.</summary>
+    public ApiAnswer History(Guid id, int? hours, DateTimeOffset now)
+    {
+        if (store.FindElement(id) is not SensorElement sensor)
+        {
+            return NotFound("There is no sensor with that id.");
+        }
+
+        var span = Math.Clamp(hours ?? 24, 1, 168);
+        var from = now.AddHours(-span);
+        var raw = store.GetSensorObservationsBetween(sensor.Id, from, now, MaxHistoryRaw).OrderBy(observation => observation.TimestampUtc).ToList();
+        var measured = raw.LastOrDefault(observation => observation.Channels.Any(channel => !channel.IsVirtual && channel.Value.HasValue))
+            ?? store.GetLatestObservation(sensor.Id);
+        var (key, label, unit) = MainChannel(measured);
+
+        var points = new List<(DateTimeOffset At, double Value)>();
+        if (key is not null)
+        {
+            // Only a reading a channel really measured: a failed check carries none, and its bare value is its state (0).
+            points.AddRange(raw
+                .Select(observation => (observation.TimestampUtc, Value: observation.Channels
+                    .FirstOrDefault(channel => string.Equals(channel.Key, key, StringComparison.OrdinalIgnoreCase))?.Value))
+                .Where(point => point.Value is { } value && double.IsFinite(value))
+                .Select(point => (point.TimestampUtc, point.Value!.Value)));
+
+            if (points.Count == 0)
+            {
+                points.AddRange(store.GetSensorStatistics(sensor.Id, from.AddDays(-1))
+                    .Where(bucket => bucket.Average is { } average && double.IsFinite(average)
+                        && string.Equals(bucket.DefaultChannelKey, key, StringComparison.OrdinalIgnoreCase))
+                    .Select(bucket => (At: bucket.BucketStartUtc.AddMinutes(bucket.BucketMinutes / 2d), Value: bucket.Average!.Value))
+                    .Where(point => point.At >= from && point.At <= now)
+                    .OrderBy(point => point.At));
+            }
+        }
+
+        return ApiAnswer.Ok(new
+        {
+            channel = label,
+            unit,
+            points = Downsample(points, from, now).Select(point => new { t = Utc(point.At), v = Math.Round(point.Value, 4) }).ToList()
+        });
+    }
+
+    // ---- acting -----------------------------------------------------------------------------------------------------
+
+    public ApiAnswer Acknowledge(MatmonUser user, Guid alertId, string? note)
+    {
+        if (!CanAcknowledge(user))
+        {
+            return Forbidden("Your role may not acknowledge alerts (viewers read only).");
+        }
+
+        var alert = store.Workspace.Alerts.FirstOrDefault(candidate => candidate.Id == alertId);
+        if (alert is null || !alert.IsActive)
+        {
+            return NotFound("There is no open alert with that id.");
+        }
+
+        return store.AcknowledgeAlert(alertId, $"{AccountName(user)} (app)", note)
+            ? ApiAnswer.Ok(new { ok = true })
+            : NotFound("There is no open alert with that id.");
+    }
+
+    public ApiAnswer Check(MatmonUser user, Guid sensorId)
+    {
+        if (!CanCheck(user))
+        {
+            return Forbidden("Only administrators may start a check.");
+        }
+
+        if (store.FindElement(sensorId) is not SensorElement sensor)
+        {
+            return NotFound("There is no sensor with that id.");
+        }
+
+        // A paused sensor, or one started less than 10 s ago, is not started again: started = false.
+        var started = !sensor.IsPaused && wakeSensors is not null && wakeSensors([sensor.Id]) > 0;
+        return new ApiAnswer(202, new { ok = true, started });
+    }
+
+    // ---- rules shared with the web UI ---------------------------------------------------------------------------------
+
+    /// <summary>As the Alerts page: admins and users (operators) acknowledge, viewers read only (<c>MatmonSecurity.CanOperateAlerts</c>).</summary>
+    public static bool CanAcknowledge(MatmonUser user) => user.Role is MatmonUserRole.Admin or MatmonUserRole.User;
+
+    /// <summary>As the sensor page's "Run now": a POST there is an admin's (<c>MatmonPageWriteGuard</c>).</summary>
+    public static bool CanCheck(MatmonUser user) => user.Role == MatmonUserRole.Admin;
+
+    public static string AccountName(MatmonUser user) => string.IsNullOrWhiteSpace(user.Email) ? user.Username : user.Email.Trim();
+
+    /// <summary>ISO-8601 UTC to the second ("2026-12-16T09:30:00Z") - what Swift's <c>.iso8601</c> date strategy reads.</summary>
+    public static string Utc(DateTimeOffset value) => value.UtcDateTime.ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", CultureInfo.InvariantCulture);
+
+    private static string? Utc(DateTimeOffset? value) => value is { } at ? Utc(at) : null;
+
+    // ---- helpers ----------------------------------------------------------------------------------------------------
+
+    private DashboardSnapshot Snapshot() =>
+        (dashboard ?? throw new InvalidOperationException("The app API needs the dashboard snapshot provider.")).CreateSnapshot();
+
+    private static object AlertItem(MonitoringAlert alert) => new
+    {
+        id = alert.Id,
+        elementId = alert.ElementId,
+        elementKind = alert.ElementKind.ToString().ToLowerInvariant(),
+        name = alert.ElementName,
+        path = string.IsNullOrWhiteSpace(alert.ElementPath) ? alert.ElementName : alert.ElementPath,
+        state = MonitoringStatePresentation.Key(alert.State),
+        message = alert.Message,
+        firstSeenUtc = Utc(alert.FirstSeenUtc),
+        lastSeenUtc = Utc(alert.LastSeenUtc),
+        acknowledgedUtc = Utc(alert.AcknowledgedUtc),
+        acknowledgedBy = alert.AcknowledgedBy,
+        recoveredUtc = Utc(alert.RecoveredUtc),
+        resolvedUtc = Utc(alert.ResolvedUtc)
+    };
+
+    /// <summary>A sensor's state as its page and the tree show it: paused, no result yet = unknown, an overdue result = unknown.</summary>
+    private static (string State, string Message) StateOf(SensorElement sensor, SensorObservation? latest, MonitoringSettings settings, DateTimeOffset now)
+    {
+        if (sensor.IsPaused)
+        {
+            return (MonitoringStatePresentation.PausedKey, "sensor paused");
+        }
+
+        if (latest is null)
+        {
+            return (MonitoringStatePresentation.UnknownKey, "no measurements yet");
+        }
+
+        if (now - latest.TimestampUtc > DashboardSnapshotProvider.EffectiveStaleAfter(settings, sensor.SensorTypeKey))
+        {
+            return (MonitoringStatePresentation.UnknownKey, "awaiting refresh (overdue)");
+        }
+
+        return (MonitoringStatePresentation.Key(latest.State), latest.Message ?? string.Empty);
+    }
+
+    /// <summary>The channel a chart of this sensor shows: the observation's default channel, else the one marked default, else
+    /// the first that measured something (never a virtual one). Same choice as the reports.</summary>
+    private static (string? Key, string Label, string? Unit) MainChannel(SensorObservation? observation)
+    {
+        if (observation?.Channels is not { Count: > 0 } channels)
+        {
+            return (null, "Value", null);
+        }
+
+        var chosen = channels.FirstOrDefault(channel => !channel.IsVirtual && channel.Value.HasValue
+                         && string.Equals(channel.Key, observation.DefaultChannelKey, StringComparison.OrdinalIgnoreCase))
+                     ?? channels.FirstOrDefault(channel => channel.IsDefault && !channel.IsVirtual && channel.Value.HasValue)
+                     ?? channels.FirstOrDefault(channel => !channel.IsVirtual && channel.Value.HasValue);
+        return chosen is null
+            ? (null, "Value", null)
+            : (chosen.Key, string.IsNullOrWhiteSpace(chosen.Label) ? chosen.Key : chosen.Label, string.IsNullOrWhiteSpace(chosen.Unit) ? null : chosen.Unit);
+    }
+
+    /// <summary>At most <see cref="MaxHistoryPoints"/> points: the window cut into equal slices, each non-empty slice one point
+    /// (mean time, mean value). Fewer points than that are returned as they are.</summary>
+    public static IReadOnlyList<(DateTimeOffset At, double Value)> Downsample(IReadOnlyList<(DateTimeOffset At, double Value)> points, DateTimeOffset from, DateTimeOffset to)
+    {
+        if (points.Count <= MaxHistoryPoints)
+        {
+            return points;
+        }
+
+        var sliceTicks = Math.Max(1, (to - from).Ticks / MaxHistoryPoints);
+        return points
+            .GroupBy(point => Math.Clamp((point.At - from).Ticks / sliceTicks, 0, MaxHistoryPoints - 1))
+            .OrderBy(group => group.Key)
+            .Select(group => (new DateTimeOffset((long)group.Average(point => (double)point.At.UtcTicks), TimeSpan.Zero), group.Average(point => point.Value)))
+            .ToList();
+    }
+
+    private static ApiAnswer NotFound(string message) => ApiAnswer.Problem(404, "not_found", message);
+
+    private static ApiAnswer Forbidden(string message) => ApiAnswer.Problem(403, "forbidden", message);
+}

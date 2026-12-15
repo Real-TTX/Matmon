@@ -184,6 +184,11 @@ public sealed partial class InMemoryMonitoringWorkspaceStore
         return _telemetry.GetElementEvents(elementId, take);
     }
 
+    public IReadOnlyList<MonitoringEvent> GetEventsPage(Guid? elementId, DateTimeOffset? beforeUtc, int take)
+    {
+        return _telemetry.GetEventsPage(elementId, beforeUtc, take);
+    }
+
     public IReadOnlyList<MonitoringAlert> GetElementAlerts(Guid elementId)
     {
         lock (_gate)

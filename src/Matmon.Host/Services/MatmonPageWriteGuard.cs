@@ -53,7 +53,8 @@ public sealed class MatmonPageWriteGuard : IAsyncPageFilter
         }
 
         // Self-service account page (e.g. set/change your own local password) - any signed-in user.
-        if (string.Equals(page, "/Account", StringComparison.OrdinalIgnoreCase))
+        // Self-service: allowing an app to sign in to one's own account (/account/apps/link) - any signed-in user, any role.
+        if (string.Equals(page, "/Account", StringComparison.OrdinalIgnoreCase) || string.Equals(page, "/AppLink", StringComparison.OrdinalIgnoreCase))
         {
             return context.HttpContext.User.Identity?.IsAuthenticated == true;
         }

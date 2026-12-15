@@ -66,6 +66,15 @@ public interface ITelemetryRepository
     /// <summary>The most recent <paramref name="take"/> events of one element, newest first.</summary>
     IReadOnlyList<MonitoringEvent> GetElementEvents(Guid elementId, int take);
 
+    /// <summary>A page of events, newest first: of one element or of all, only those strictly before <paramref name="beforeUtc"/>
+    /// when given (the app API's paging). The default filters the plain queries; the SQLite store asks the database.</summary>
+    IReadOnlyList<MonitoringEvent> GetEventsPage(Guid? elementId, DateTimeOffset? beforeUtc, int take) =>
+        (elementId is { } id ? GetElementEvents(id, int.MaxValue) : GetEvents(int.MaxValue))
+            .Where(entry => beforeUtc is not { } before || entry.TimestampUtc < before)
+            .OrderByDescending(entry => entry.TimestampUtc)
+            .Take(Math.Max(0, take))
+            .ToList();
+
     IReadOnlyList<MonitoringEvent> GetAllEvents();
 
     int PruneEvents(DateTimeOffset cutoffUtc);

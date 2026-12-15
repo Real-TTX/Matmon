@@ -935,6 +935,9 @@ public sealed partial class InMemoryMonitoringWorkspaceStore
         // else, and a restore must not make another machine notify someone's phone.
         document.PushDevices = [];
 
+        // A signed-in app's token opens this instance's app API for its user; restored elsewhere it would open that one too.
+        document.AppDevices = [];
+
         // The collectors (where they run, ports, allow-lists), the log's retention, the trap communities and v3 users.
         if (!sections.HasFlag(WorkspaceBackupSection.Collectors))
         {
@@ -1224,6 +1227,7 @@ public sealed partial class InMemoryMonitoringWorkspaceStore
             ["AgentRolloutKeys"] = (null, "rollout keys issued here - restored elsewhere they would let machines enrol there"),
             ["PendingAgents"] = (null, "machines waiting for approval on this instance"),
             ["ApiTokens"] = (null, "they open this instance's API"),
+            ["AppDevices"] = (null, "a signed-in app's token opens this instance's app API"),
             ["BackupJobs"] = (WorkspaceBackupSection.BackupJobs, ""),
             ["SensorHistory"] = (WorkspaceBackupSection.SensorHistory, ""),
             ["Events"] = (WorkspaceBackupSection.Events, ""),

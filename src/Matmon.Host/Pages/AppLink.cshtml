@@ -1,0 +1,73 @@
+@page "/account/apps/link"
+@model AppLinkModel
+@{
+    ViewData["Title"] = "Sign in an app";
+}
+
+@if (!string.IsNullOrWhiteSpace(Model.ErrorMessage))
+{
+    <div class="mat-alert mat-alert--danger" role="alert">@MatUi.Icon("x-circle")<div class="mat-alert__body">@Model.ErrorMessage</div></div>
+}
+
+<div class="mat-stack">
+    @if (Model.Outcome == "allowed")
+    {
+        <section class="mat-card">
+            <div class="mat-card__head">@MatUi.Icon("check-circle")<h2 class="mat-card__title">@Model.DeviceName is signed in</h2></div>
+            <div class="mat-card__body mat-stack">
+                <p>Go back to the app - it continues by itself in a few seconds. It acts with your account and your role.</p>
+                <p class="mat-hint">You can disconnect it at any time under Account &gt; Security &gt; Apps.</p>
+                <div class="mat-btn-row">
+                    <a class="mat-btn mat-btn--secondary" href="/account#security">@MatUi.Icon("smartphone")<span>My apps</span></a>
+                </div>
+            </div>
+        </section>
+    }
+    else if (Model.Outcome == "denied")
+    {
+        <section class="mat-card">
+            <div class="mat-card__head">@MatUi.Icon("x-circle")<h2 class="mat-card__title">Sign-in refused</h2></div>
+            <div class="mat-card__body">
+                <p>@Model.DeviceName was not signed in. The app shows that the sign-in was refused.</p>
+            </div>
+        </section>
+    }
+    else if (Model.Pending is { } pending)
+    {
+        <section class="mat-card">
+            <div class="mat-card__head">@MatUi.Icon("smartphone")<h2 class="mat-card__title">Allow @pending.DeviceName to use your account?</h2></div>
+            <div class="mat-card__body mat-stack">
+                <p>An app asks to sign in to this Matmon instance as <strong>@User.Identity?.Name</strong>. Allow it only if you started the sign-in yourself and the app shows the same code.</p>
+                <dl class="mat-kv">
+                    <dt>Device</dt><dd>@pending.DeviceName</dd>
+                    <dt>App</dt><dd><span class="mat-mono">@pending.Client</span></dd>
+                    <dt>Code</dt><dd><span class="mat-mono">@pending.UserCode</span></dd>
+                </dl>
+                <p class="mat-hint">The app can then read the monitoring and - as your role allows - acknowledge alerts and start checks.</p>
+                <form method="post" class="mat-btn-row">
+                    <input type="hidden" name="Code" value="@pending.UserCode" />
+                    <button type="submit" asp-page-handler="Allow" class="mat-btn mat-btn--primary">@MatUi.Icon("check")<span>Allow</span></button>
+                    <button type="submit" asp-page-handler="Deny" class="mat-btn mat-btn--secondary">@MatUi.Icon("x")<span>Deny</span></button>
+                </form>
+            </div>
+        </section>
+    }
+    else
+    {
+        <section class="mat-card">
+            <div class="mat-card__head">@MatUi.Icon("smartphone")<h2 class="mat-card__title">Sign in an app</h2></div>
+            <div class="mat-card__body">
+                <form method="get" class="mat-form" novalidate>
+                    <div class="mat-field">
+                        <label class="mat-label" for="Code">Code shown in the app <span class="mat-req" aria-hidden="true">*</span></label>
+                        <input id="Code" name="code" class="mat-input mat-mono" autocomplete="off" autocapitalize="characters" spellcheck="false" placeholder="ABCD-EFGH" required data-msg-required="Please enter the code the app shows." />
+                        <span class="mat-error" aria-live="polite"></span>
+                    </div>
+                    <div class="mat-btn-row">
+                        <button type="submit" class="mat-btn mat-btn--primary">@MatUi.Icon("arrow-right")<span>Continue</span></button>
+                    </div>
+                </form>
+            </div>
+        </section>
+    }
+</div>

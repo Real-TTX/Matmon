@@ -660,13 +660,18 @@ public sealed class DashboardSnapshotProvider : IDashboardSnapshotProvider
                 : $"{host.Name} is offline for {AgentOffline.Describe(now - since)} - waits for it to come back";
     }
 
-    private static TimeSpan EffectiveStaleAfter(MonitoringSettings settings, string sensorTypeKey)
-    {
-        var interval = settings.PollingInterval is { } configured && configured > TimeSpan.Zero
+    /// <summary>How often a sensor runs: its interval, an "every N seconds" schedule, else its type's default (the app API shows it).</summary>
+    internal static TimeSpan EffectiveInterval(MonitoringSettings settings, string sensorTypeKey) =>
+        settings.PollingInterval is { } configured && configured > TimeSpan.Zero
             ? configured
             : settings.PollingSchedule is { Mode: MonitoringScheduleMode.Every, EverySeconds: { } every } && every > 0
                 ? TimeSpan.FromSeconds(every)
                 : SensorScheduleDefaults.Resolve(sensorTypeKey);
+
+    /// <summary>After this a sensor's last result is overdue and the sensor shows Unknown (twice its cadence, at least 90 s).</summary>
+    internal static TimeSpan EffectiveStaleAfter(MonitoringSettings settings, string sensorTypeKey)
+    {
+        var interval = EffectiveInterval(settings, sensorTypeKey);
         var staleAfter = interval * 2;
         return staleAfter < TimeSpan.FromSeconds(90) ? TimeSpan.FromSeconds(90) : staleAfter;
     }

@@ -98,6 +98,7 @@ public sealed partial class InMemoryMonitoringWorkspaceStore
         document.AgentRolloutKeys ??= [];
         document.PendingAgents ??= [];
         document.ApiTokens ??= [];
+        document.AppDevices ??= [];
         document.BackupJobs ??= [];
         document.SensorHistory ??= [];
         document.Events ??= [];

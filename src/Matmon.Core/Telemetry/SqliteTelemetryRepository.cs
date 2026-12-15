@@ -629,6 +629,31 @@ public sealed class SqliteTelemetryRepository : ITelemetryRepository, IDisposabl
         }
     }
 
+    public IReadOnlyList<MonitoringEvent> GetEventsPage(Guid? elementId, DateTimeOffset? beforeUtc, int take)
+    {
+        if (take <= 0)
+        {
+            return [];
+        }
+
+        lock (_sync)
+        {
+            using var cmd = _connection.CreateCommand();
+            cmd.CommandText =
+                """
+                SELECT id, ts, kind, element_id, element_kind, element_name, element_path, state, message, details, actor
+                FROM event
+                WHERE ($element IS NULL OR element_id = $element) AND ($before IS NULL OR ts < $before)
+                ORDER BY ts DESC
+                LIMIT $take;
+                """;
+            cmd.Parameters.AddWithValue("$element", elementId is { } id ? id.ToString() : DBNull.Value);
+            cmd.Parameters.AddWithValue("$before", beforeUtc is { } before ? before.ToUnixTimeMilliseconds() : DBNull.Value);
+            cmd.Parameters.AddWithValue("$take", take);
+            return ReadEvents(cmd);
+        }
+    }
+
     public IReadOnlyList<MonitoringEvent> GetEvents(int take)
     {
         if (take <= 0)

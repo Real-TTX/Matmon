@@ -359,6 +359,10 @@ builder.Services.AddRateLimiter(options =>
     options.AddPolicy("api", context => RateLimitPartition.GetFixedWindowLimiter(
         context.Connection.RemoteIpAddress?.ToString() ?? "unknown",
         _ => new FixedWindowRateLimiterOptions { PermitLimit = 300, Window = TimeSpan.FromMinutes(1), QueueLimit = 0 }));
+    // The app API's device sign-in (anonymous: start + poll every 3 s) - one app needs ~20 calls a minute.
+    options.AddPolicy(Matmon.Host.Services.Api.AppApiEndpoints.SignInRateLimit, context => RateLimitPartition.GetFixedWindowLimiter(
+        context.Connection.RemoteIpAddress?.ToString() ?? "unknown",
+        _ => new FixedWindowRateLimiterOptions { PermitLimit = 30, Window = TimeSpan.FromMinutes(1), QueueLimit = 0 }));
 });
 builder.Services.AddRazorPages(options =>
 {
@@ -410,6 +414,8 @@ builder.Services.AddSingleton<TunnelAuthSecret>();
 builder.Services.AddSingleton<TunnelState>();
 builder.Services.AddSingleton<Pending2faCookie>();
 builder.Services.AddSingleton<LoginCodeStore>();
+// Pending device sign-ins of the native apps (/api/app/v1/device/*, /account/apps/link) - in memory, 10 minutes.
+builder.Services.AddSingleton<Matmon.Host.Services.Api.AppDeviceSignIns>();
 // Holds the "newer build available" signal the cloud returns on each heartbeat. Registered globally (the
 // layout reads it) even though only the Primary's CloudConnectionService writes it.
 builder.Services.AddSingleton<CloudUpdateState>();
@@ -1026,6 +1032,10 @@ if (runtimeOptions.Mode == AppMode.Primary)
         var (refusal, _) = Authorize(http, store, ApiTokenScopes.Maintenance);
         return refusal ?? Answer(new Matmon.Host.Services.Api.MaintenanceApi(store).Delete(id));
     });
+
+    // The app API for the native apps (MatmonMobile): device sign-in, then an app token (mma_...) or - through Matmon.Cloud's
+    // app proxy - the trusted tunnel assertion. Services/Api/AppApi + AppApiEndpoints.
+    Matmon.Host.Services.Api.AppApiEndpoints.MapAppApi(app);
 
     // MCP (Model Context Protocol, "Streamable HTTP", stateless JSON answers): an AI assistant connects here with an API
     // token; tools/list offers only the tools the token's scopes allow (McpServer). No server-sent stream (GET = 405).

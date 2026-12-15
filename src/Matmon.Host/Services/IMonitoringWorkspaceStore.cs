@@ -212,7 +212,8 @@ public interface IMonitoringWorkspaceStore
 
     NotificationRule? FindNotificationRule(Guid id);
 
-    bool AcknowledgeAlert(Guid alertId, string? acknowledgedBy = null);
+    /// <summary>Acknowledges an open alert; <paramref name="note"/> (optional) goes into the event "Alert acknowledged by ...: note".</summary>
+    bool AcknowledgeAlert(Guid alertId, string? acknowledgedBy = null, string? note = null);
 
     /// <summary>Mute an element's alerting (acknowledge + suppress re-opening). Null <paramref name="duration"/> = permanent.</summary>
     void MuteElementAlerts(Guid elementId, TimeSpan? duration, string? mutedBy);
@@ -257,6 +258,22 @@ public interface IMonitoringWorkspaceStore
     /// <summary>The devices a browser-notification rule reaches: a built-in user group's members', or those of the users with
     /// the given e-mail addresses.</summary>
     IReadOnlyList<PushDevice> ResolvePushDevices(Guid? builtInReceiverId, string? emailTargets);
+
+    /// <summary>An app signed in by device sign-in (<c>/api/app/v1</c>) for an enabled user: the record and its token, which is
+    /// handed out once. At most <c>MaxAppDevicesPerUser</c> per user - the oldest go. Throws for an unknown or disabled user.</summary>
+    AppDeviceIssue CreateAppDevice(Guid userId, string? name, string? client);
+
+    /// <summary>A user's signed-in apps (newest first).</summary>
+    IReadOnlyList<AppDevice> GetAppDevices(Guid userId);
+
+    int CountAppDevices();
+
+    /// <summary>Disconnects an app - only the user's own when <paramref name="userId"/> is given.</summary>
+    bool RemoveAppDevice(Guid deviceId, Guid? userId);
+
+    /// <summary>Checks an app token (<c>mma_...</c>, constant-time against every stored hash): Ok with the app and its enabled
+    /// user, Missing, or Invalid (unknown token, or its user is disabled / deleted). Records the use at most every 10 min.</summary>
+    AppDeviceCheck CheckAppDeviceToken(string? secret);
 
     /// <summary>The push sensor a token belongs to (constant-time compare), or null.</summary>
     PushSensorTarget? FindPushSensor(string token);
@@ -326,6 +343,9 @@ public interface IMonitoringWorkspaceStore
 
     /// <summary>The most recent events of one element, newest first (the sensor page's status history).</summary>
     IReadOnlyList<MonitoringEvent> GetElementEvents(Guid elementId, int take = 5000);
+
+    /// <summary>A page of events, newest first - of one element or all - strictly before <paramref name="beforeUtc"/> when given.</summary>
+    IReadOnlyList<MonitoringEvent> GetEventsPage(Guid? elementId, DateTimeOffset? beforeUtc, int take);
 
     /// <summary>The alerts (open and the kept history) of one element, cloned.</summary>
     IReadOnlyList<MonitoringAlert> GetElementAlerts(Guid elementId);

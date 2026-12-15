@@ -243,5 +243,53 @@
                 }
             </div>
         </section>
+
+        @* Apps signed in to this account by device sign-in (/account/apps/link) - the Matmon iPhone app. *@
+        <section class="mat-card">
+            <div class="mat-card__head">@MatUi.Icon("smartphone")<h2 class="mat-card__title">Apps</h2><span class="mat-text-muted mm-push-end">@Model.Apps.Count</span></div>
+            @if (Model.Apps.Count == 0)
+            {
+                <div class="mat-card__body">
+                    <div class="mat-empty">
+                        <div class="mat-empty__icon">@MatUi.Icon("smartphone")</div>
+                        <div class="mat-empty__title">No app signed in</div>
+                        <p>Sign in with the Matmon app: it shows a code, which you allow here with your account.</p>
+                    </div>
+                </div>
+            }
+            else
+            {
+                <div class="mat-table-wrap">
+                    <table class="mat-table">
+                        <caption class="mat-sr-only">Apps signed in to your account</caption>
+                        <thead>
+                            <tr>
+                                <th scope="col">App</th>
+                                <th scope="col">Signed in</th>
+                                <th scope="col">Last used</th>
+                                <th scope="col"><span class="mat-sr-only">Actions</span></th>
+                            </tr>
+                        </thead>
+                        <tbody>
+                            @foreach (var app in Model.Apps)
+                            {
+                                <tr>
+                                    <td data-label="App" class="mat-table__primary">@app.Name</td>
+                                    <td data-label="Signed in">@app.CreatedUtc.ToDisplay().ToString("yyyy-MM-dd HH:mm")</td>
+                                    <td data-label="Last used">@(app.LastUsedUtc is { } used ? used.ToDisplay().ToString("yyyy-MM-dd HH:mm") : "-")</td>
+                                    <td class="mat-table__cell-actions">
+                                        <div class="mat-table__actions">
+                                            <form method="post" asp-page-handler="DisconnectApp" asp-route-id="@app.Id">
+                                                <button type="submit" class="mat-btn mat-btn--ghost mat-btn--sm" aria-label="Disconnect @app.Name" data-confirm="Disconnect this app? It has to sign in again." data-confirm-ok="Disconnect">@MatUi.Icon("x")<span>Disconnect</span></button>
+                                            </form>
+                                        </div>
+                                    </td>
+                                </tr>
+                            }
+                        </tbody>
+                    </table>
+                </div>
+            }
+        </section>
     </div>
 </section>

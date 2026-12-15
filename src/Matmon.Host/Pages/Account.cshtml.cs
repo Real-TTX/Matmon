@@ -56,6 +56,16 @@ public class AccountModel : PageModel
     /// <summary>This user's browsers with notifications on (the Notifications tab).</summary>
     public IReadOnlyList<PushDevice> Devices { get; private set; } = [];
 
+    /// <summary>The apps signed in to this account by device sign-in (the Security tab's "Apps" card).</summary>
+    public IReadOnlyList<AppDevice> Apps { get; private set; } = [];
+
+    /// <summary>Disconnects one of the user's apps - its token stops working at once.</summary>
+    public IActionResult OnPostDisconnectApp(Guid id)
+    {
+        StatusMessage = _workspaceStore.RemoveAppDevice(id, UserId) ? "App disconnected - it has to sign in again." : null;
+        return RedirectToPage(null, null, null, "security");
+    }
+
     public void OnGet() => LoadAll();
 
     /// <summary>Forgets one of the user's devices (a lost phone, an old laptop) - that browser gets nothing more.</summary>
@@ -123,6 +133,7 @@ public class AccountModel : PageModel
         TwoFactorEnabled = user?.TwoFactorEnabled ?? false;
         TwoFactorSince = user?.TotpEnrolledUtc;
         Devices = _workspaceStore.GetPushDevices(UserId);
+        Apps = _workspaceStore.GetAppDevices(UserId);
     }
 
     private void LoadTimeZone()

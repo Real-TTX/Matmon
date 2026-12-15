@@ -381,6 +381,7 @@ public sealed partial class InMemoryMonitoringWorkspaceStore : IMonitoringWorksp
                 {
                     _document.Users.Remove(stale);
                     _document.PushDevices?.RemoveAll(device => device.UserId == stale.Id);
+                    _document.AppDevices?.RemoveAll(device => device.UserId == stale.Id);
                     changed = true;
                 }
             }
@@ -641,6 +642,7 @@ public sealed partial class InMemoryMonitoringWorkspaceStore : IMonitoringWorksp
 
             _document.Users.Remove(user);
             _document.PushDevices?.RemoveAll(device => device.UserId == userId); // their devices go with them
+            _document.AppDevices?.RemoveAll(device => device.UserId == userId); // and their signed-in apps
             QueueSave(SavePriority.Configuration);
             return true;
         }
@@ -1096,7 +1098,7 @@ public sealed partial class InMemoryMonitoringWorkspaceStore : IMonitoringWorksp
         }
     }
 
-    public bool AcknowledgeAlert(Guid alertId, string? acknowledgedBy = null)
+    public bool AcknowledgeAlert(Guid alertId, string? acknowledgedBy = null, string? note = null)
     {
         lock (_gate)
         {
@@ -1137,7 +1139,8 @@ public sealed partial class InMemoryMonitoringWorkspaceStore : IMonitoringWorksp
                     ElementName = alert.ElementName,
                     ElementPath = alert.ElementPath,
                     State = alert.State,
-                    Message = $"Alert acknowledged{(string.IsNullOrWhiteSpace(alert.AcknowledgedBy) ? string.Empty : $" by {alert.AcknowledgedBy}")}",
+                    Message = $"Alert acknowledged{(string.IsNullOrWhiteSpace(alert.AcknowledgedBy) ? string.Empty : $" by {alert.AcknowledgedBy}")}"
+                        + (string.IsNullOrWhiteSpace(note) ? string.Empty : $": {note.Trim()[..Math.Min(note.Trim().Length, 500)]}"),
                     Actor = alert.AcknowledgedBy
                 });
                 QueueSave(SavePriority.Configuration);
@@ -5263,6 +5266,9 @@ public sealed partial class InMemoryMonitoringWorkspaceStore : IMonitoringWorksp
 
         /// <summary>Tokens for the instance's own API (hashed). Instance-bound: never in a backup.</summary>
         public List<ApiToken> ApiTokens { get; set; } = [];
+
+        /// <summary>Apps signed in by device sign-in (the iPhone app; token hashed). Instance-bound: never in a backup.</summary>
+        public List<AppDevice> AppDevices { get; set; } = [];
 
         public List<WorkspaceBackupJob> BackupJobs { get; set; } = [];
 

@@ -31,6 +31,12 @@ public static class TunnelAutoLogin
     public const string TunnelAuthHeader = "X-Matmon-Tunnel-Auth";
     public const string CloudAccessHeader = "X-Matmon-Cloud-Access";
 
+    /// <summary>The <c>HttpContext.Items</c> key set when THIS request's user was made from the trusted cloud assertion.</summary>
+    public const string TrustedAssertionItem = "Matmon.TunnelAssertionTrusted";
+
+    /// <summary>Whether this request's user came from the cloud's assertion through our own tunnel (not from a cookie).</summary>
+    public static bool IsTrusted(HttpContext context) => context.Items.TryGetValue(TrustedAssertionItem, out var flag) && flag is true;
+
     /// <summary>
     /// Register between <c>UseAuthentication</c> and <c>UseAuthorization</c>. Every request that arrives through
     /// the tunnel carries the cloud's identity assertion + our tunnel secret, so we authenticate the request
@@ -59,10 +65,12 @@ public static class TunnelAutoLogin
 
                 // Authenticate THIS request straight from the trusted assertion - no cookie dependency.
                 context.User = principal;
+                // The app API (/api/app/v1) accepts this principal ONLY when it came from here - never from a cookie.
+                context.Items[TrustedAssertionItem] = true;
 
                 // Only (re)issue the backup cookie when the identity actually changed, so we don't emit a
-                // Set-Cookie on every AJAX poll.
-                if (!alreadySignedIn)
+                // Set-Cookie on every AJAX poll. The app API (Matmon.Cloud's app proxy) gets none: an app has no use for it.
+                if (!alreadySignedIn && !context.Request.Path.StartsWithSegments("/api/app"))
                 {
                     if (user.RemoteAccessKey is not null)
                     {
