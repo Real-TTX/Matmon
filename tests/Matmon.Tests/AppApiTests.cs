@@ -259,16 +259,19 @@ public sealed class AppApiTests : IDisposable
         Assert.Equal("admin", admin.GetProperty("role").GetString());
         Assert.True(admin.GetProperty("canAcknowledge").GetBoolean());
         Assert.True(admin.GetProperty("canCheck").GetBoolean());
+        Assert.True(admin.GetProperty("canMute").GetBoolean());
 
         var op = Read(AppApi.Me(User(store, Operator)));
         Assert.Equal("user", op.GetProperty("role").GetString());
         Assert.True(op.GetProperty("canAcknowledge").GetBoolean());
         Assert.False(op.GetProperty("canCheck").GetBoolean());
+        Assert.True(op.GetProperty("canMute").GetBoolean());
 
         var viewer = Read(AppApi.Me(User(store, Viewer)));
         Assert.Equal("viewer", viewer.GetProperty("role").GetString());
         Assert.False(viewer.GetProperty("canAcknowledge").GetBoolean());
         Assert.False(viewer.GetProperty("canCheck").GetBoolean());
+        Assert.False(viewer.GetProperty("canMute").GetBoolean());
     }
 
     // ---- reading and acting -------------------------------------------------------------------------------------------
@@ -425,6 +428,60 @@ public sealed class AppApiTests : IDisposable
             .Select(item => item.GetProperty("message").GetString()).ToList();
         Assert.Equal(["b", "a", "older"], exact); // with a fraction it is strictly before
         Assert.Equal("bad_request", Error(api.Events(null, "yesterday", null)));
+    }
+
+    [Fact]
+    public void An_operator_mutes_an_alert_for_a_while_or_for_good_and_unmutes_it_and_the_history_reaches_back()
+    {
+        var store = Boot();
+        var now = DateTimeOffset.UtcNow;
+        store.RecordSensorObservation(SensorId, Latency(SensorState.Critical, 900, "Too slow"), now);
+        var api = new AppApi(store, Dashboard(store));
+        var alertId = Assert.Single(store.Workspace.Alerts).Id;
+
+        Assert.Equal("forbidden", Error(api.Mute(User(store, Viewer), alertId, 60)));
+        Assert.Equal("not_found", Error(api.Mute(User(store, Operator), Guid.NewGuid(), 60)));
+        Assert.Equal("bad_request", Error(api.Mute(User(store, Operator), alertId, 43_201)));
+        Assert.Equal("bad_request", Error(api.Mute(User(store, Operator), alertId, -1)));
+
+        // for an hour: the episode leaves the active list, the history shows it muted until then
+        var muted = Read(api.Mute(User(store, Operator), alertId, 60));
+        Assert.True(muted.GetProperty("ok").GetBoolean());
+        var until = DateTimeOffset.Parse(muted.GetProperty("mutedUntilUtc").GetString()!, System.Globalization.CultureInfo.InvariantCulture);
+        Assert.InRange(until, now.AddMinutes(59), now.AddMinutes(61));
+        Assert.Empty(Read(api.Alerts(false, DateTimeOffset.UtcNow)).GetProperty("items").EnumerateArray());
+        var history = Assert.Single(Read(api.Alerts(true, DateTimeOffset.UtcNow)).GetProperty("items").EnumerateArray());
+        Assert.True(history.GetProperty("muted").GetBoolean());
+        Assert.Equal(muted.GetProperty("mutedUntilUtc").GetString(), history.GetProperty("mutedUntilUtc").GetString());
+
+        var mute = Assert.Single(Read(api.MuteList()).GetProperty("items").EnumerateArray());
+        Assert.Equal(SensorId, mute.GetProperty("elementId").GetGuid());
+        Assert.Equal("HTTP", mute.GetProperty("name").GetString());
+        Assert.Equal("Primary Probe / web-01 / HTTP", mute.GetProperty("path").GetString());
+        Assert.Equal("operator@example.com (app)", mute.GetProperty("mutedBy").GetString());
+
+        // for good: no end
+        var forever = Read(api.Mute(User(store, Admin), alertId, null));
+        Assert.Equal(JsonValueKind.Null, forever.GetProperty("mutedUntilUtc").ValueKind);
+        var permanent = Assert.Single(Read(api.MuteList()).GetProperty("items").EnumerateArray());
+        Assert.Equal(JsonValueKind.Null, permanent.GetProperty("mutedUntilUtc").ValueKind);
+        Assert.True(Assert.Single(Read(api.Alerts(true, DateTimeOffset.UtcNow)).GetProperty("items").EnumerateArray()).GetProperty("muted").GetBoolean());
+
+        // un-mute: viewers may not, an unknown element is a 404, twice is fine
+        Assert.Equal("forbidden", Error(api.Unmute(User(store, Viewer), SensorId)));
+        Assert.Equal("not_found", Error(api.Unmute(User(store, Operator), Guid.NewGuid())));
+        Assert.True(Read(api.Unmute(User(store, Operator), SensorId)).GetProperty("unmuted").GetBoolean());
+        Assert.False(Read(api.Unmute(User(store, Operator), SensorId)).GetProperty("unmuted").GetBoolean());
+        Assert.Empty(Read(api.MuteList()).GetProperty("items").EnumerateArray());
+        Assert.False(Assert.Single(Read(api.Alerts(true, DateTimeOffset.UtcNow)).GetProperty("items").EnumerateArray()).GetProperty("muted").GetBoolean());
+        Assert.Contains(store.GetElementEvents(SensorId), entry => entry.Kind == MonitoringEventKind.AlertMuted && entry.Actor == "operator@example.com (app)");
+
+        // the history: hours reaches further back (a resolved alert of 3 days ago), elementId narrows to one element
+        var later = DateTimeOffset.UtcNow.AddDays(3);
+        Assert.Empty(Read(api.Alerts(true, later)).GetProperty("items").EnumerateArray());
+        Assert.Single(Read(api.Alerts(true, later, hours: 96)).GetProperty("items").EnumerateArray());
+        Assert.Single(Read(api.Alerts(true, later, hours: 96, elementId: SensorId)).GetProperty("items").EnumerateArray());
+        Assert.Empty(Read(api.Alerts(true, later, hours: 96, elementId: HostId)).GetProperty("items").EnumerateArray());
     }
 
     [Fact]

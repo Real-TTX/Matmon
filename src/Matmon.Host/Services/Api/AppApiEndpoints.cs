@@ -44,8 +44,18 @@ public static class AppApiEndpoints
         group.MapGet("/status", (HttpContext http, IMonitoringWorkspaceStore store, IDashboardSnapshotProvider dashboard) =>
             WithCaller(http, store, _ => new AppApi(store, dashboard).Status(DateTimeOffset.UtcNow))).RequireRateLimiting("api");
 
-        group.MapGet("/alerts", (HttpContext http, IMonitoringWorkspaceStore store, string? all) =>
-            WithCaller(http, store, _ => new AppApi(store).Alerts(all is "true" or "True" or "1", DateTimeOffset.UtcNow))).RequireRateLimiting("api");
+        group.MapGet("/alerts", (HttpContext http, IMonitoringWorkspaceStore store, string? all, string? hours, string? elementId) =>
+            WithCaller(http, store, caller =>
+                !string.IsNullOrWhiteSpace(elementId) && !Guid.TryParse(elementId, out var _)
+                    ? ApiAnswer.Problem(400, "bad_request", "elementId must be an element id (a GUID).")
+                    : new AppApi(store).Alerts(
+                        all is "true" or "True" or "1",
+                        DateTimeOffset.UtcNow,
+                        int.TryParse(hours, out var span) ? span : null,
+                        Guid.TryParse(elementId, out var id) ? id : null))).RequireRateLimiting("api");
+
+        group.MapGet("/mutes", (HttpContext http, IMonitoringWorkspaceStore store) =>
+            WithCaller(http, store, _ => new AppApi(store).MuteList())).RequireRateLimiting("api");
 
         group.MapGet("/events", (HttpContext http, IMonitoringWorkspaceStore store, string? limit, string? before, string? elementId) =>
             WithCaller(http, store, caller =>
@@ -76,6 +86,21 @@ public static class AppApiEndpoints
             var (request, bad) = await ReadAsync<AppAcknowledgeRequest>(http);
             return bad ?? Answer(new AppApi(store).Acknowledge(caller!.User, id, request?.Note));
         }).RequireRateLimiting("api");
+
+        group.MapPost("/alerts/{id:guid}/mute", async (Guid id, HttpContext http, IMonitoringWorkspaceStore store) =>
+        {
+            var (refusal, caller) = AppApi.Authenticate(store, http.Request.Headers.Authorization, TunnelAutoLogin.IsTrusted(http), http.User);
+            if (refusal is not null)
+            {
+                return Answer(refusal);
+            }
+
+            var (request, bad) = await ReadAsync<AppMuteRequest>(http);
+            return bad ?? Answer(new AppApi(store).Mute(caller!.User, id, request?.Minutes));
+        }).RequireRateLimiting("api");
+
+        group.MapPost("/elements/{id:guid}/unmute", (Guid id, HttpContext http, IMonitoringWorkspaceStore store) =>
+            WithCaller(http, store, caller => new AppApi(store).Unmute(caller.User, id))).RequireRateLimiting("api");
 
         group.MapPost("/sensors/{id:guid}/check", (Guid id, HttpContext http, IMonitoringWorkspaceStore store, SensorWakeService wake) =>
             WithCaller(http, store, caller => new AppApi(store, null, ids => wake.WakeSensors(ids)).Check(caller.User, id))).RequireRateLimiting("api");

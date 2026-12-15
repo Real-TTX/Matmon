@@ -15,6 +15,9 @@ public sealed record AppDevicePollRequest(string? DeviceCode = null);
 /// <summary>The body of <c>POST /api/app/v1/alerts/{id}/ack</c>.</summary>
 public sealed record AppAcknowledgeRequest(string? Note = null);
 
+/// <summary>The body of <c>POST /api/app/v1/alerts/{id}/mute</c>: minutes (null or 0 = until un-muted).</summary>
+public sealed record AppMuteRequest(int? Minutes = null);
+
 /// <summary>Who calls the app API: an enabled user, and the app (null when the call came through the cloud tunnel).</summary>
 public sealed record AppCaller(MatmonUser User, AppDevice? Device);
 
@@ -135,6 +138,7 @@ public sealed class AppApi(
         name = string.IsNullOrWhiteSpace(user.Username) ? AccountName(user) : user.Username,
         role = user.Role.ToString().ToLowerInvariant(),
         canAcknowledge = CanAcknowledge(user),
+        canMute = CanMute(user),
         canCheck = CanCheck(user)
     });
 
@@ -172,18 +176,34 @@ public sealed class AppApi(
         });
     }
 
-    /// <summary>The active alerts, newest first; with <paramref name="all"/> also those resolved in the last 24 hours.</summary>
-    public ApiAnswer Alerts(bool all, DateTimeOffset now)
+    /// <summary>The active alerts, newest first; with <paramref name="all"/> also those resolved in the last
+    /// <paramref name="hours"/> (1..720, default 24) - the alert history; <paramref name="elementId"/> = one element's only.</summary>
+    public ApiAnswer Alerts(bool all, DateTimeOffset now, int? hours = null, Guid? elementId = null)
     {
-        var since = now.AddHours(-24);
+        var since = now.AddHours(-Math.Clamp(hours ?? 24, 1, 720));
+        var mutes = Mutes();
         var items = store.Workspace.Alerts
+            .Where(alert => elementId is not { } id || alert.ElementId == id)
             .Where(alert => alert.IsActive || all && alert.ResolvedUtc >= since)
             .OrderByDescending(alert => alert.FirstSeenUtc)
             .ThenByDescending(alert => alert.LastSeenUtc)
-            .Select(AlertItem)
+            .Select(alert => AlertItem(alert, mutes))
             .ToList();
         return ApiAnswer.Ok(new { items });
     }
+
+    /// <summary>The elements whose alerts are muted now (System-wide, as the Alerts page lists them).</summary>
+    public ApiAnswer MuteList() => ApiAnswer.Ok(new
+    {
+        items = store.GetActiveAlertMutes().Select(mute => new
+        {
+            elementId = mute.ElementId,
+            name = mute.ElementName,
+            path = string.IsNullOrWhiteSpace(mute.ElementPath) ? mute.ElementName : mute.ElementPath,
+            mutedUntilUtc = Utc(mute.MutedUntilUtc),
+            mutedBy = mute.MutedBy
+        }).ToList()
+    });
 
     /// <summary>
     /// The event log as the web Events page shows it (every signed-in role reads it), newest first: all events or one
@@ -280,7 +300,7 @@ public sealed class AppApi(
                     : latest!.State == SensorState.Healthy ? "ok" : "unknown"
             }).ToList(),
             alerts = store.GetElementAlerts(sensor.Id).Where(alert => alert.IsActive)
-                .OrderByDescending(alert => alert.FirstSeenUtc).Select(AlertItem).ToList()
+                .OrderByDescending(alert => alert.FirstSeenUtc).Select(alert => AlertItem(alert, Mutes())).ToList()
         });
     }
 
@@ -349,6 +369,54 @@ public sealed class AppApi(
             : NotFound("There is no open alert with that id.");
     }
 
+    /// <summary>
+    /// Mutes the alerts of the alert's element, as the Alerts page's Mute does (operators and admins): the current episode is
+    /// resolved and nothing re-opens until the mute ends - after <paramref name="minutes"/> (1..43200), or with null / 0 until
+    /// someone un-mutes it (the page's "until un-muted").
+    /// </summary>
+    public ApiAnswer Mute(MatmonUser user, Guid alertId, int? minutes)
+    {
+        if (!CanMute(user))
+        {
+            return Forbidden("Your role may not mute alerts (viewers read only).");
+        }
+
+        var alert = store.Workspace.Alerts.FirstOrDefault(candidate => candidate.Id == alertId);
+        if (alert is null)
+        {
+            return NotFound("There is no alert with that id.");
+        }
+
+        if (minutes is < 0 or > MaxMuteMinutes)
+        {
+            return ApiAnswer.Problem(400, "bad_request", $"minutes must be 1..{MaxMuteMinutes} (30 days), or 0 / null to mute until un-muted.");
+        }
+
+        store.MuteElementAlerts(alert.ElementId, minutes is > 0 ? TimeSpan.FromMinutes(minutes.Value) : null, $"{AccountName(user)} (app)");
+        var mute = store.GetActiveAlertMutes().FirstOrDefault(candidate => candidate.ElementId == alert.ElementId);
+        return ApiAnswer.Ok(new { ok = true, mutedUntilUtc = Utc(mute?.MutedUntilUtc) });
+    }
+
+    /// <summary>Ends an element's mute (as the Alerts page's Un-mute); an element that was not muted is fine too.</summary>
+    public ApiAnswer Unmute(MatmonUser user, Guid elementId)
+    {
+        if (!CanMute(user))
+        {
+            return Forbidden("Your role may not un-mute alerts (viewers read only).");
+        }
+
+        if (store.FindElement(elementId) is null && store.GetActiveAlertMutes().All(mute => mute.ElementId != elementId))
+        {
+            return NotFound("There is no element with that id.");
+        }
+
+        var unmuted = store.UnmuteElement(elementId, $"{AccountName(user)} (app)");
+        return ApiAnswer.Ok(new { ok = true, unmuted });
+    }
+
+    /// <summary>The longest mute the app sets in one go (30 days, as the MCP server).</summary>
+    public const int MaxMuteMinutes = 43_200;
+
     public ApiAnswer Check(MatmonUser user, Guid sensorId)
     {
         if (!CanCheck(user))
@@ -371,6 +439,9 @@ public sealed class AppApi(
     /// <summary>As the Alerts page: admins and users (operators) acknowledge, viewers read only (<c>MatmonSecurity.CanOperateAlerts</c>).</summary>
     public static bool CanAcknowledge(MatmonUser user) => user.Role is MatmonUserRole.Admin or MatmonUserRole.User;
 
+    /// <summary>As the Alerts page's Mute / Un-mute - the same POST rule as acknowledging.</summary>
+    public static bool CanMute(MatmonUser user) => CanAcknowledge(user);
+
     /// <summary>As the sensor page's "Run now": a POST there is an admin's (<c>MatmonPageWriteGuard</c>).</summary>
     public static bool CanCheck(MatmonUser user) => user.Role == MatmonUserRole.Admin;
 
@@ -386,7 +457,10 @@ public sealed class AppApi(
     private DashboardSnapshot Snapshot() =>
         (dashboard ?? throw new InvalidOperationException("The app API needs the dashboard snapshot provider.")).CreateSnapshot();
 
-    private static object AlertItem(MonitoringAlert alert) => new
+    private Dictionary<Guid, AlertMuteInfo> Mutes() =>
+        store.GetActiveAlertMutes().GroupBy(mute => mute.ElementId).ToDictionary(group => group.Key, group => group.First());
+
+    private static object AlertItem(MonitoringAlert alert, IReadOnlyDictionary<Guid, AlertMuteInfo> mutes) => new
     {
         id = alert.Id,
         elementId = alert.ElementId,
@@ -400,7 +474,9 @@ public sealed class AppApi(
         acknowledgedUtc = Utc(alert.AcknowledgedUtc),
         acknowledgedBy = alert.AcknowledgedBy,
         recoveredUtc = Utc(alert.RecoveredUtc),
-        resolvedUtc = Utc(alert.ResolvedUtc)
+        resolvedUtc = Utc(alert.ResolvedUtc),
+        muted = mutes.ContainsKey(alert.ElementId),
+        mutedUntilUtc = mutes.TryGetValue(alert.ElementId, out var mute) ? Utc(mute.MutedUntilUtc) : null
     };
 
     /// <summary>A sensor's state as its page and the tree show it: paused, no result yet = unknown, an overdue result = unknown.</summary>
