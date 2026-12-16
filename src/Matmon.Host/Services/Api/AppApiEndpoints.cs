@@ -105,6 +105,30 @@ public static class AppApiEndpoints
         group.MapPost("/sensors/{id:guid}/check", (Guid id, HttpContext http, IMonitoringWorkspaceStore store, SensorWakeService wake) =>
             WithCaller(http, store, caller => new AppApi(store, null, ids => wake.WakeSensors(ids)).Check(caller.User, id))).RequireRateLimiting("api");
 
+        group.MapPost("/push", async (HttpContext http, IMonitoringWorkspaceStore store) =>
+        {
+            var (refusal, caller) = AppApi.Authenticate(store, http.Request.Headers.Authorization, TunnelAutoLogin.IsTrusted(http), http.User);
+            if (refusal is not null)
+            {
+                return Answer(refusal);
+            }
+
+            var (request, bad) = await ReadAsync<AppPushRequest>(http);
+            return bad ?? Answer(new AppApi(store).RegisterPush(caller!.User, request));
+        }).RequireRateLimiting("api");
+
+        group.MapDelete("/push", async (HttpContext http, IMonitoringWorkspaceStore store) =>
+        {
+            var (refusal, caller) = AppApi.Authenticate(store, http.Request.Headers.Authorization, TunnelAutoLogin.IsTrusted(http), http.User);
+            if (refusal is not null)
+            {
+                return Answer(refusal);
+            }
+
+            var (request, bad) = await ReadAsync<AppPushRequest>(http);
+            return bad ?? Answer(new AppApi(store).RemovePush(caller!.User, request?.Endpoint ?? http.Request.Query["endpoint"]));
+        }).RequireRateLimiting("api");
+
         // anything else under the prefix: a JSON 404 instead of the page pipeline
         group.Map("/{**rest}", () => Answer(ApiAnswer.Problem(404, "not_found", "There is no such call in the app API.")));
     }

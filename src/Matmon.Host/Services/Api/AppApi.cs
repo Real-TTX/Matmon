@@ -18,6 +18,10 @@ public sealed record AppAcknowledgeRequest(string? Note = null);
 /// <summary>The body of <c>POST /api/app/v1/alerts/{id}/mute</c>: minutes (null or 0 = until un-muted).</summary>
 public sealed record AppMuteRequest(int? Minutes = null);
 
+/// <summary>The body of <c>POST /api/app/v1/push</c> (and of <c>DELETE</c>, which reads only the endpoint): a Web Push
+/// subscription - the app's push address at Matmon Cloud's APNs bridge and the keys the message is encrypted for.</summary>
+public sealed record AppPushRequest(string? Endpoint = null, string? P256dh = null, string? Auth = null, string? Name = null);
+
 /// <summary>Who calls the app API: an enabled user, and the app (null when the call came through the cloud tunnel).</summary>
 public sealed record AppCaller(MatmonUser User, AppDevice? Device);
 
@@ -129,6 +133,65 @@ public sealed class AppApi(
         caller.Device is { } device && store.RemoveAppDevice(device.Id, caller.User.Id)
             ? ApiAnswer.Ok(new { ok = true })
             : ApiAnswer.Problem(404, "not_found", "This call was not made with an app token, so there is no app to disconnect.");
+
+    // ---- push notifications -----------------------------------------------------------------------------------------
+
+    /// <summary>
+    /// The app switches notifications on for its user: its subscription becomes one of the user's <see cref="PushDevice"/>s,
+    /// exactly like a browser's, so the rules with the "Browser notifications" sender reach it and Account > Notifications
+    /// lists it. The endpoint is the app's address at Matmon Cloud's APNs bridge; the instance encrypts every message for the
+    /// app's key, so the bridge forwards what it cannot read. Registering the same endpoint again updates it (the app does so
+    /// at each start). <c>reached</c> says whether an enabled rule with that sender reaches the user at all.
+    /// </summary>
+    public ApiAnswer RegisterPush(MatmonUser user, AppPushRequest? request)
+    {
+        if (request is null || string.IsNullOrWhiteSpace(request.Endpoint) || string.IsNullOrWhiteSpace(request.P256dh) || string.IsNullOrWhiteSpace(request.Auth))
+        {
+            return ApiAnswer.Problem(400, "bad_request", "endpoint, p256dh and auth are needed.");
+        }
+
+        PushDevice device;
+        try
+        {
+            device = store.RegisterPushDevice(user.Id, request.Endpoint, request.P256dh, request.Auth,
+                string.IsNullOrWhiteSpace(request.Name) ? "MatMon app" : request.Name);
+        }
+        catch (InvalidOperationException exception)
+        {
+            return ApiAnswer.Problem(400, "bad_request", exception.Message);
+        }
+
+        return ApiAnswer.Ok(new { id = device.Id, reached = PushReaches(user) });
+    }
+
+    /// <summary>The app switches notifications off again (or disconnects): the user's device with that endpoint goes.</summary>
+    public ApiAnswer RemovePush(MatmonUser user, string? endpoint)
+    {
+        var clean = endpoint?.Trim();
+        var device = string.IsNullOrEmpty(clean)
+            ? null
+            : store.GetPushDevices(user.Id).FirstOrDefault(candidate => string.Equals(candidate.Endpoint, clean, StringComparison.Ordinal));
+        return ApiAnswer.Ok(new { ok = true, removed = device is not null && store.RemovePushDevice(device.Id, user.Id) });
+    }
+
+    /// <summary>Whether an enabled rule with an enabled browser-notification sender names this user: a built-in user group
+    /// their role belongs to, or an enabled receiver with their e-mail address (what <c>CreateBrowserPush</c> resolves).</summary>
+    public bool PushReaches(MatmonUser user)
+    {
+        var workspace = store.Workspace;
+        var senders = workspace.NotificationSenders
+            .Where(sender => sender.Kind == NotificationEndpointKind.Push && sender.Enabled)
+            .Select(sender => sender.Id)
+            .ToHashSet();
+        var email = user.Email?.Trim() ?? string.Empty;
+        return workspace.NotificationRules.Any(rule =>
+            rule.Enabled && rule.SenderId is Guid senderId && senders.Contains(senderId) && rule.ReceiverId is Guid receiverId
+            && (NotificationReceiverDefaults.Find(receiverId) is { } group
+                ? group.RoleMatch(user.Role)
+                : email.Length > 0 && workspace.NotificationReceivers.FirstOrDefault(candidate => candidate.Id == receiverId) is { Kind: NotificationEndpointKind.Email, Enabled: true } receiver
+                    && receiver.Target.Split([',', ';', ' ', '\n'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+                        .Contains(email, StringComparer.OrdinalIgnoreCase)));
+    }
 
     // ---- reading ----------------------------------------------------------------------------------------------------
 

@@ -5,6 +5,7 @@ using Matmon.Core.Domain;
 using Matmon.Core.Telemetry;
 using Matmon.Host.Services;
 using Matmon.Host.Services.Api;
+using Matmon.Host.Services.WebPush;
 using Microsoft.AspNetCore.DataProtection;
 using Microsoft.Extensions.FileProviders;
 using Microsoft.Extensions.Hosting;
@@ -33,6 +34,9 @@ public sealed class AppApiTests : IDisposable
 
     public AppApiTests() => Directory.CreateDirectory(_dir);
 
+    /// <summary>A store with extra top-level members (for <see cref="AppApiPushTests"/>).</summary>
+    internal InMemoryMonitoringWorkspaceStore BootFor(string extra) => Boot(extra);
+
     public void Dispose()
     {
         foreach (var owned in Enumerable.Reverse(_owned))
@@ -42,7 +46,7 @@ public sealed class AppApiTests : IDisposable
         try { Directory.Delete(_dir, recursive: true); } catch { /* temp */ }
     }
 
-    private InMemoryMonitoringWorkspaceStore Boot()
+    private InMemoryMonitoringWorkspaceStore Boot(string extra = "")
     {
         var path = Path.Combine(_dir, $"ws-{Guid.NewGuid():N}.json");
         File.WriteAllText(path, $$"""
@@ -54,7 +58,7 @@ public sealed class AppApiTests : IDisposable
                 { "id": "{{Operator}}", "username": "operator", "email": "operator@example.com", "role": "User", "isEnabled": true, "passwordHash": "x" },
                 { "id": "{{Viewer}}", "username": "viewer", "email": "viewer@example.com", "role": "Viewer", "isEnabled": true, "passwordHash": "x" },
                 { "id": "{{Disabled}}", "username": "gone", "email": "gone@example.com", "role": "Admin", "isEnabled": false, "passwordHash": "x" }
-              ],
+              ],{{extra}}
               "rootProbe": { "$kind": "probe", "probeId": "primary", "id": "{{RootId}}", "name": "Primary Probe", "children": [
                 { "$kind": "host", "id": "{{HostId}}", "parentId": "{{RootId}}", "name": "web-01", "address": "10.0.0.10", "children": [
                   { "$kind": "sensor", "id": "{{SensorId}}", "parentId": "{{HostId}}", "name": "HTTP", "sensorTypeKey": "http", "target": "https://web-01" }
@@ -519,6 +523,73 @@ public sealed class AppApiTests : IDisposable
         Assert.False(Read(paused).GetProperty("started").GetBoolean());
         Assert.Single(woken);
         Assert.Equal("paused", Read(api.Sensor(SensorId, DateTimeOffset.UtcNow)).GetProperty("state").GetString());
+    }
+}
+
+public sealed class AppApiPushTests : IDisposable
+{
+    private static readonly Guid Admin = new("aaaaaaaa-0000-0000-0000-000000000001");
+    private static readonly Guid Viewer = new("aaaaaaaa-0000-0000-0000-000000000003");
+    private static readonly Guid PushSender = new("bbbbbbbb-0000-0000-0000-000000000001");
+    private readonly AppApiTests _boot = new();
+
+    public void Dispose() => _boot.Dispose();
+
+    private static readonly string P256dh = WebPushEncryption.ToBase64Url(Enumerable.Repeat((byte)4, 65).ToArray());
+    private static readonly string Auth = WebPushEncryption.ToBase64Url(new byte[16]);
+    private const string Endpoint = "https://cloud.matmon.eu/api/push/v1/send/abc";
+
+    private static JsonElement Read(ApiAnswer answer) => JsonSerializer.SerializeToElement(answer.Body, new JsonSerializerOptions(JsonSerializerDefaults.Web));
+
+    [Fact]
+    public void The_app_registers_its_subscription_as_a_push_device_of_its_user_and_takes_it_away_again()
+    {
+        var store = _boot.BootFor($$"""
+             "notificationSenders": [ { "id": "{{PushSender}}", "name": "Browser notifications", "kind": "Push", "enabled": true } ],
+             "notificationRules": [ { "id": "cccccccc-0000-0000-0000-000000000001", "name": "Admins", "enabled": true,
+               "senderId": "{{PushSender}}", "receiverId": "{{NotificationReceiverDefaults.AllAdminsReceiverId}}" } ],
+            """);
+        var api = new AppApi(store);
+        var admin = store.FindUser(Admin)!;
+        var viewer = store.FindUser(Viewer)!;
+
+        var first = api.RegisterPush(admin, new AppPushRequest(Endpoint, P256dh, Auth, "MatMon on iPhone"));
+        Assert.Equal(200, first.Status);
+        Assert.True(Read(first).GetProperty("reached").GetBoolean());
+        var device = Assert.Single(store.GetPushDevices(Admin));
+        Assert.Equal(Endpoint, device.Endpoint);
+        Assert.Equal("MatMon on iPhone", device.Name);
+
+        // again at the next start: the same device, not a second one
+        api.RegisterPush(admin, new AppPushRequest(Endpoint, P256dh, Auth));
+        Assert.Equal(device.Id, Assert.Single(store.GetPushDevices(Admin)).Id);
+        Assert.Equal("MatMon app", store.GetPushDevices(Admin)[0].Name);
+
+        // a viewer is no admin: the only rule does not reach them
+        var other = api.RegisterPush(viewer, new AppPushRequest(Endpoint + "2", P256dh, Auth));
+        Assert.False(Read(other).GetProperty("reached").GetBoolean());
+
+        Assert.Equal("bad_request", Read(api.RegisterPush(admin, new AppPushRequest("http://insecure", P256dh, Auth))).GetProperty("error").GetString());
+        Assert.Equal("bad_request", Read(api.RegisterPush(admin, new AppPushRequest(Endpoint, "short", Auth))).GetProperty("error").GetString());
+        Assert.Equal("bad_request", Read(api.RegisterPush(admin, null)).GetProperty("error").GetString());
+
+        // the viewer cannot take the admin's device away
+        Assert.False(Read(api.RemovePush(viewer, Endpoint)).GetProperty("removed").GetBoolean());
+        Assert.True(Read(api.RemovePush(admin, Endpoint)).GetProperty("removed").GetBoolean());
+        Assert.Empty(store.GetPushDevices(Admin));
+        Assert.False(Read(api.RemovePush(admin, Endpoint)).GetProperty("removed").GetBoolean());
+    }
+
+    [Fact]
+    public void Without_an_enabled_rule_with_the_browser_sender_the_app_hears_nothing_and_is_told()
+    {
+        var store = _boot.BootFor($$"""
+             "notificationSenders": [ { "id": "{{PushSender}}", "name": "Browser notifications", "kind": "Push", "enabled": false } ],
+             "notificationRules": [ { "id": "cccccccc-0000-0000-0000-000000000001", "name": "All", "enabled": true,
+               "senderId": "{{PushSender}}", "receiverId": "{{NotificationReceiverDefaults.AllUsersReceiverId}}" } ],
+            """);
+        var answer = new AppApi(store).RegisterPush(store.FindUser(Admin)!, new AppPushRequest(Endpoint, P256dh, Auth));
+        Assert.False(Read(answer).GetProperty("reached").GetBoolean());
     }
 }
 
